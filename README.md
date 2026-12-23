@@ -1,0 +1,72 @@
+# VPN Connect
+
+A small native Windows app for Palo Alto GlobalProtect VPNs that use single sign-on (SAML). It signs you in inside
+its own window and runs the official `openconnect` underneath.
+
+## Install
+
+1. Disconnect or quit the official GlobalProtect client. Two VPN clients should not be active at once.
+2. Download `VPN-Connect-Setup.exe` from the [latest release](https://github.com/mattiafelice-palermo/vpn-connect/releases/latest),
+   run it and approve the Windows prompt. The file is not code-signed, so SmartScreen may
+   ask first: "More info", then "Run anyway".
+3. Open **VPN Connect** from the Start menu and add your server, the same address the GlobalProtect
+   app uses. Then choose **Connect**.
+
+It installs in `C:\Program Files\VPN Connect` and adds one Windows service, which starts only when you connect
+and stops by itself about a minute after the connection ends. Remove it from Windows Settings, Apps.
+
+## Update
+
+The app asks GitHub once a day whether this project has a newer release, and shows it under **Settings**. Nothing is
+downloaded until you choose **Update**. The installer must match the SHA-256 checksum GitHub lists for it, and Windows
+then asks for permission. Updating ends an active connection and keeps your settings. The daily check can be switched
+off in **Settings**. Running a newer `VPN-Connect-Setup.exe` by hand does the same.
+
+## Closing
+
+Closing or minimising the window leaves the app, and any connection, running in the tray. To quit, right-click the
+tray icon and choose **Quit**; that also disconnects.
+
+## Check that it works
+
+1. The page says **Connected** with an address, and **Stats** shows the DNS server and routes.
+2. `Get-NetAdapter "VPN Connect"` in PowerShell shows the adapter as Up.
+3. Open an internal address that only works on the VPN.
+4. Choose **Disconnect**. The adapter disappears, and `Get-NetRoute` no longer lists the VPN's networks.
+
+If something fails, **Log** shows every step. Sign-in cookies and links are never written there.
+
+## How it fits together
+
+| Part | Runs as | Does |
+|---|---|---|
+| `vpn-connect.exe` | you | window, tray icon, sign-in page (only while signing in) |
+| `vpn-connect-service.exe` | Windows (LocalSystem) | starts and stops openconnect, because a tunnel needs administrator rights |
+| `openconnect\openconnect.exe` | started by the service | the VPN connection |
+| `openconnect\route-guard.js` | started by openconnect | refuses anything but plain addresses from the server, then runs the official routes and DNS script |
+
+The one-time cookie goes from the app to the service over a local pipe and to openconnect on its standard input,
+never on a command line or to disk. Quitting the app, or a crash, ends the tunnel within about 10 seconds.
+Settings, the saved sign-in and the logo are in `%LOCALAPPDATA%\VPN Connect`.
+
+## Limits
+
+- openconnect cannot send device checks (HIP reports) from Windows. If your organisation requires one, the tunnel
+  may connect but give limited access. **Stats** says when a check was requested.
+- Palo Alto's Cloud Authentication Service sign-in is not supported.
+- The window is drawn by the app itself, so screen readers cannot read it. It can be used from the keyboard.
+- Another account signed in on the same PC can also talk to the service while it runs.
+
+## Build
+
+Needs Rust (MSVC toolchain) and Visual Studio Build Tools with the Windows SDK. Then:
+
+    powershell -ExecutionPolicy Bypass -File build.ps1
+
+This checks the openconnect files against `payload\openconnect.sha256`, builds everything and writes
+`dist\VPN-Connect-Setup.exe`. Tests: `cargo test`.
+
+To release: raise `version` in `Cargo.toml`, build, then publish the installer under a tag of the same version. The
+file name must stay the same, because the app looks for it.
+
+    gh release create v0.2.0 dist\VPN-Connect-Setup.exe --title "VPN Connect 0.2.0" --notes "What changed"

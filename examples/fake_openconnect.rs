@@ -1,0 +1,21 @@
+//! Stand-in for openconnect.exe in tests: same output and Ctrl+C behaviour, no network, no admin rights.
+use std::{io::Write, sync::atomic::{AtomicBool, Ordering::SeqCst}, thread::sleep, time::Duration};
+use windows::{core::BOOL, Win32::System::Console::SetConsoleCtrlHandler};
+static STOP: AtomicBool = AtomicBool::new(false);
+unsafe extern "system" fn h(_: u32) -> BOOL { STOP.store(true, SeqCst); true.into() }
+fn say(s: &str) { println!("{s}"); let _ = std::io::stdout().flush(); sleep(Duration::from_millis(150)); }
+fn main() {
+    unsafe { let _ = SetConsoleCtrlHandler(Some(h), true); }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut cookie = String::new(); std::io::stdin().read_line(&mut cookie).unwrap();
+    say(&format!("ARGS {}", args.join(" | ")));
+    say(&format!("cookie seen: {}", cookie.trim()));
+    say("POST https://vpn.example.com/ssl-vpn/login.esp");
+    if args.iter().any(|a| a == "--user=refused") { eprintln!("Authentication failure: Invalid username or password"); eprintln!("Failed to complete authentication"); std::process::exit(2); }
+    say("Connected to HTTPS on vpn.example.com with ciphersuite (TLS1.2)-(ECDHE-SECP256R1)-(RSA-SHA256)-(AES-256-GCM)");
+    say("ESP session established with server");
+    say("Configured as 10.20.30.40, with SSL disconnected and ESP established");
+    say("Using Wintun device 'VPN Connect', index 42");
+    let t = std::time::Instant::now(); while !STOP.load(SeqCst) { sleep(Duration::from_millis(20)); if args.iter().any(|a| a == "--user=dropped") && t.elapsed().as_millis() > 3000 { eprintln!("Session terminated by server"); std::process::exit(1); } }
+    say("Logout successful."); say("User cancelled (SIGINT/SIGTERM); exiting.");
+}

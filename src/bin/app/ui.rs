@@ -1,0 +1,400 @@
+//! All pages. Sizes and colours are the design's own numbers.
+use crate::{update::State, config::Path, edit::Edit, gfx::*, App, View};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Page { Connect, Servers, Stats, Log, Settings }
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Id { Nav(Page), Min, Max, Close, Primary, Pick, External, Paste, UsePaste, Server(usize), Remove, PathSel(Path), Pin, Draft, Save, Add, Toggle(u8), Forget, Update, Chart, LogBox }
+pub struct Hit { pub id: Id, pub r: R, pub tab: bool }
+
+const INK: C = rgb(0x171C20);
+const INK2: C = rgb(0x26313A);
+const MUTED: C = rgb(0x3B454C);
+const PRI: C = rgb(0x00658E);
+const DEEP: C = rgb(0x003F5A);
+const NONE: C = C(0, 0.0);
+const CARD: f32 = 0.62;
+
+pub struct P<'a> { pub g: &'a Gfx, pub a: &'a App, pub hits: Vec<Hit>, pub w: f32, pub h: f32, pub max_scroll: f32 }
+
+impl P<'_> {
+    fn hit(&mut self, id: Id, r: R, tab: bool) { self.hits.push(Hit { id, r, tab }); }
+    /// Hover and press shading plus the keyboard focus ring.
+    fn state(&self, id: Id, r: R, rad: f32) {
+        if self.a.hover == Some(id) { self.g.fill(r, rad, C(0x00283C, if self.a.down == Some(id) { 0.14 } else { 0.06 })); }
+        if self.a.focus == Some(id) && self.a.keys { self.g.ring(r.inset(-3.0), rad + 3.0, 2.0, DEEP); }
+    }
+    fn button(&mut self, id: Id, r: R, bg: C, ink: C, label: &str, size: f32) {
+        self.g.fill(r, 8.0, bg);
+        self.state(id, r, 8.0);
+        self.g.text(label, r, size, F::Med, ink, Al::Ce);
+        self.hit(id, r, true);
+    }
+    fn small(&mut self, id: Id, x: f32, y: f32, label: &str) -> R {
+        let b = r(x, y, self.g.width(label, 14.0, F::Med).ceil() + 32.0, 44.0);
+        self.button(id, b, white(0.7), DEEP, label, 14.0);
+        b
+    }
+    fn field(&mut self, id: Id, b: R, e: &Edit, hint: &str, bg: C) {
+        self.g.fill(b, 8.0, bg);
+        let on = self.a.focus == Some(id);
+        if on { self.g.ring(b, 8.0, 2.0, PRI); }
+        let t = r(b.x + 14.0, b.y, b.w - 28.0, b.h);
+        let s = e.shown();
+        let at = |n: usize| self.g.width(&s.chars().take(n).collect::<String>(), 14.0, F::Reg);
+        let cx = if on { at(e.caret) } else { 0.0 };
+        let off = (cx - t.w + 2.0).max(0.0);
+        self.g.clip(r(t.x - 1.0, t.y, t.w + 2.0, t.h), || {
+            if on { let (a, z) = e.range(); if a != z { self.g.fill(r(t.x - off + at(a), t.y + 12.0, at(z) - at(a), 20.0), 2.0, rgb(0xBFE2F4)); } }
+            if s.is_empty() { self.g.text(hint, t, 14.0, F::Reg, rgb(0x5B666E), Al::L); }
+            else { self.g.text(&s, r(t.x - off, t.y, if on { 20000.0 } else { t.w }, t.h), 14.0, F::Reg, INK, Al::L); }
+            if on { self.g.fill(r(t.x - off + cx, t.y + 13.0, 1.4, 18.0), 0.0, INK); }
+        });
+        self.hit(id, b, true);
+    }
+    fn title(&self, x: f32, w: f32, s: &str) { self.g.text(s, r(x, 52.0, w, 34.0), 26.0, F::Reg, INK, Al::L); }
+
+    pub fn all(&mut self) {
+        // Tint over Windows' acrylic, then the sidebar's lighter layer
+        self.g.glass(self.w, self.h, crate::TINT);
+        self.g.fill(r(0.0, 0.0, 84.0, self.h), 0.0, white(0.34));
+        self.rail();
+        self.caption();
+        let main = if self.a.split() { self.a.base_w } else { self.w };
+        match self.a.page {
+            Page::Connect => self.connect(main),
+            p => {
+                let w = (main - 84.0 - 48.0).min(640.0);
+                let x = 84.0 + (main - 84.0 - w) / 2.0;
+                match p { Page::Servers => self.servers(x, w), Page::Stats => self.stats(x, w), Page::Log => self.log(x, w), _ => self.settings(x, w) }
+            }
+        }
+        if self.a.split() { self.panel(); }
+    }
+
+    fn rail(&mut self) {
+        for x in [31.0, 53.0] { self.g.circle(x, 28.0, 4.5, 2.6, rgb(0x004F71)); }
+        self.g.line((37.0, 28.0), (47.0, 28.0), 2.6, rgb(0x004F71));
+        let bottom = self.h - 76.0;
+        for (p, y, name) in [(Page::Connect, 54.0, "Connect"), (Page::Servers, 124.0, "Servers"), (Page::Stats, 194.0, "Stats"), (Page::Log, 264.0, "Log"), (Page::Settings, bottom, "Settings")] {
+            let (cur, pill) = (self.a.page == p, r(14.0, y + 6.0, 56.0, 32.0));
+            let ink = if cur { rgb(0x00344B) } else { rgb(0x2C343A) };
+            if cur { self.g.fill(pill, 8.0, rgb(0xBFE2F4)); }
+            self.state(Id::Nav(p), pill, 8.0);
+            let (x, iy) = (31.0, y + 11.0);
+            let s = |d| self.g.svg(d, x, iy, 1.0, 1.8, ink);
+            match p {
+                Page::Connect => s("M11 3v8M6.2 6.2a7 7 0 1 0 9.6 0"),
+                Page::Servers => { for t in [4.0, 12.0] { self.g.ring(r(x + 2.1, iy + t - 0.9, 17.8, 7.8), 2.4, 1.8, ink); } s("M6.5 7h.01M6.5 15h.01") }
+                Page::Stats => s("M3 18h16M4 14l4-5 4 3 6-8"),
+                Page::Log => s("M4 6h14M4 11h14M4 16h9"),
+                Page::Settings => { s("M3 7h7M16 7h3M3 15h3M12 15h7"); self.g.circle(x + 13.0, iy + 7.0, 2.5, 1.8, ink); self.g.circle(x + 9.0, iy + 15.0, 2.5, 1.8, ink) }
+            }
+            self.g.text(name, r(0.0, y + 42.0, 84.0, 16.0), 12.0, F::Med, ink, Al::Ce);
+            if p == Page::Connect {
+                let c = match self.a.view { View::Connected => Some(0x17663A), View::Failed(..) => Some(0xA31515), _ => None };
+                if let Some(c) = c { self.g.circle(61.0, y + 13.0, 5.0, 0.0, rgb(c)); }
+            }
+            if p == Page::Settings && matches!(self.a.update, State::Available(_)) { self.g.circle(61.0, y + 13.0, 5.0, 0.0, PRI); }
+            self.hit(Id::Nav(p), r(0.0, y, 84.0, 64.0), true);
+        }
+    }
+
+    fn caption(&mut self) {
+        let x = self.w - 128.0;
+        for (id, cx, d) in [(Id::Min, 19.5, "M14 22h11"), (Id::Max, 62.0, "M57 17h10v10H57z"), (Id::Close, 104.0, "M99 17l10 10M109 17L99 27")] {
+            let b = r(x + cx - 20.0, 8.0, 40.0, 36.0);
+            let hot = self.a.hover == Some(id);
+            if hot { self.g.fill(b, 8.0, if id == Id::Close { rgb(0xC42B1C) } else { C(0x00283C, 0.08) }); }
+            self.g.svg(d, x, 4.0, 1.0, 1.3, if hot && id == Id::Close { rgb(0xFFFFFF) } else { rgb(0x2C343A) });
+            self.hit(id, b, false);
+        }
+    }
+
+    fn connect(&mut self, main: f32) {
+        let w = (main - 84.0 - 72.0).min(420.0);
+        let x = 84.0 + (main - 84.0 - w) / 2.0;
+        let cx = x + w / 2.0;
+        let v = &self.a.view;
+        let busy = matches!(v, View::Checking | View::Signin | View::Connecting(_));
+        let solid = matches!(v, View::Disconnected | View::Failed(..));
+        let (tile, tink, head, line, style) = match v {
+            View::Connected => (rgb(0xC2EBCD), rgb(0x0E4D2A), rgb(0x0E4D2A), rgb(0x17663A), 0),
+            View::Failed(..) => (rgb(0xFFDAD6), rgb(0x8C1010), rgb(0x8C1010), rgb(0xA31515), 2),
+            _ if busy => (rgb(0xC7E7F8), DEEP, DEEP, PRI, 1),
+            _ => (white(CARD), rgb(0x2C343A), INK, rgb(0x5C6B75), 1),
+        };
+        // This PC ---- office
+        for (tx, d) in [(x, "M6 8h24v16H6zM3 29h30"), (x + w - 76.0, "M7 31V6h14v25M21 14h8v17M4 31h28M12 12h4M12 18h4M12 24h4")] {
+            self.g.fill(r(tx, 84.0, 76.0, 76.0), 12.0, tile);
+            self.g.svg(d, tx + 19.0, 103.0, 38.0 / 36.0, 2.2, tink);
+        }
+        self.g.hline(x + 88.0, x + w - 88.0, 122.0, 4.0, style, line);
+        let none = self.a.cfg.servers.is_empty();
+        let (h1, detail) = match v {
+            View::Disconnected if none => ("Add your server", "Type the VPN address your organisation gave you. It is the same one the GlobalProtect app uses.".into()),
+            View::Disconnected => ("Disconnected", String::new()),
+            View::Checking => ("Signing in", "Checking for a saved sign-in.".into()),
+            View::Signin => ("Signing in", if self.a.external { if self.a.draft_bad { "That is not a complete sign-in link. Copy the whole link that starts with globalprotectcallback:" } else { "Finish in your browser. If it does not come back here, paste the sign-in link:" }.into() } else { "Finish on the right.".into() }),
+            View::Connecting(s) => ("Connecting", ["Contacting the gateway.", "Starting the tunnel.", "Setting routes and DNS."][(*s).min(2) as usize].into()),
+            View::Connected => ("Connected", String::new()),
+            View::Disconnecting => ("Disconnecting", "Restoring your routes and DNS.".into()),
+            View::Failed(t, d) => (*t, d.clone()),
+        };
+        self.g.text(h1, r(x - 20.0, 188.0, w + 40.0, 40.0), 32.0, F::Reg, head, Al::Ce);
+        // Server name
+        let host = self.a.cfg.server().host.clone();
+        let tw = self.g.width(&host, 15.0, F::Reg).ceil().min(w - 44.0);
+        let pw = tw + if solid { 44.0 } else { 24.0 };
+        let b = r(cx - pw / 2.0, 232.0, pw, 44.0);
+        if solid && !none { self.state(Id::Pick, b, 8.0); self.g.svg("M4 2l4 4-4 4", b.x + 12.0 + tw + 8.0, 248.0, 1.0, 1.8, INK2); self.hit(Id::Pick, b, true); }
+        self.g.text(&host, r(b.x + 12.0, 232.0, tw + 1.0, 44.0), 15.0, F::Reg, INK2, Al::L);
+
+        // Middle: logo, message, progress or figures, centred as one block
+        let (top, bottom) = (276.0, self.h - 84.0);
+        let bar = matches!(v, View::Checking | View::Connecting(_));
+        let dh = if detail.is_empty() { 0.0 } else { self.g.para(&detail, 0.0, 0.0, w, 15.0, 22.0, F::Reg, None, Al::Ce) };
+        let mut parts = vec![];
+        let lh = self.g.logo.as_ref().map_or(0.0, |l| l.h);
+        if dh > 0.0 { parts.push(dh); }
+        if bar { parts.push(4.0); }
+        if *v == View::Signin { parts.push(44.0); }
+        if *v == View::Connected { parts.push(104.0); }
+        let rest: f32 = parts.iter().sum::<f32>() + 12.0 * parts.len().saturating_sub(1) as f32;
+        let gap = if rest > 0.0 && lh > 0.0 { 20.0 } else { 0.0 };
+        let show_logo = lh > 0.0 && lh + gap + rest <= bottom - top - 8.0;
+        let total = rest + if show_logo { lh + gap } else { 0.0 };
+        let mut y = top + (bottom - top - total) / 2.0;
+        if show_logo { self.g.draw_logo(cx, y); y += lh + gap; }
+        if dh > 0.0 { self.g.para(&detail, x, y, w, 15.0, 22.0, F::Reg, Some(INK2), Al::Ce); y += dh + 12.0; }
+        if bar {
+            let k = match v { View::Checking => 0.14, View::Connecting(s) => [0.34, 0.67, 0.92][(*s).min(2) as usize], _ => 0.0 };
+            self.g.fill(r(x, y, w, 4.0), 2.0, C(0x004F71, 0.22));
+            self.g.fill(r(x, y, w * k, 4.0), 2.0, PRI);
+        }
+        if *v == View::Signin {
+            if self.a.external {
+                self.field(Id::Paste, r(x, y, w - 72.0, 44.0), &self.a.paste, "Paste the sign-in link", white(0.7));
+                self.button(Id::UsePaste, r(x + w - 64.0, y, 64.0, 44.0), rgb(0xCDE6F4), rgb(0x00344B), "Use", 14.0);
+            } else {
+                let bw = self.g.width("Use my browser instead", 14.0, F::Med) + 24.0;
+                self.button(Id::External, r(cx - bw / 2.0, y, bw, 44.0), NONE, DEEP, "Use my browser instead", 14.0);
+            }
+        }
+        if *v == View::Connected {
+            self.g.fill(r(x, y, w, 104.0), 8.0, white(0.58));
+            for (i, (k, t)) in [("Address", self.a.status.address.clone()), ("Connected for", self.a.uptime()), ("Signed in as", self.a.status.user.clone())].into_iter().enumerate() {
+                let ry = y + 12.0 + i as f32 * 30.0;
+                self.g.text(k, r(x + 16.0, ry, 110.0, 20.0), 14.0, F::Reg, MUTED, Al::L);
+                self.g.text(&t, r(x + 120.0, ry, w - 136.0, 20.0), 14.0, F::Med, INK, Al::Ri);
+            }
+        }
+        let label = match v { View::Disconnected if none => "Add server", View::Disconnected => "Connect", View::Connected => "Disconnect", View::Disconnecting => "Disconnecting", View::Failed(t, _) if *t == "Sign-in refused" => "Sign in again", View::Failed(..) => "Try again", _ => "Cancel" };
+        self.button(Id::Primary, r(x, self.h - 76.0, w, 48.0), if solid { PRI } else { white(0.7) }, if solid { rgb(0xFFFFFF) } else { DEEP }, label, 16.0);
+    }
+
+    fn panel(&mut self) {
+        let x = self.a.base_w - 2.0;
+        let b = r(x, 52.0, self.w - 12.0 - x, self.h - 64.0);
+        if b.w < 20.0 { return; }
+        self.g.fill(b, 8.0, rgb(0xFFFFFF));
+        self.g.fill_corners(r(b.x, b.y, b.w, 36.0), 8.0, [true, true, false, false], rgb(0xE3EEF4));
+        self.g.clip(b, || {
+            self.g.svg("M1.5 7h11v8h-11zM4 7V4.5a3 3 0 0 1 6 0V7", b.x + 16.0, b.y + 10.0, 1.0, 1.6, rgb(0x2C343A));
+            self.g.text(&self.a.page_host, r(b.x + 40.0, b.y + 8.0, (b.w - 56.0).max(10.0), 20.0), 13.0, F::Reg, INK, Al::L);
+        });
+    }
+
+    fn servers(&mut self, x: f32, w: f32) {
+        self.title(x, w, "Servers");
+        let view = r(x - 6.0, 94.0, w + 12.0, self.h - 94.0 - 16.0);
+        let locked = !matches!(self.a.view, View::Disconnected | View::Failed(..));
+        let start = self.hits.len();
+        let mut y = 102.0 - self.a.scroll;
+        let top = y;
+        self.g.push(view);
+        for i in 0..self.a.cfg.servers.len() {
+            let s = &self.a.cfg.servers[i];
+            let on = i == self.a.cfg.selected;
+            let h = if on { 312.0 } else { 60.0 };
+            self.g.fill(r(x, y, w, h), 8.0, white(if on { 0.72 } else { 0.42 }));
+            if !locked { self.state(Id::Server(i), r(x, y, w, 60.0), 8.0); self.hit(Id::Server(i), r(x, y, w, 60.0), true); }
+            self.g.circle(x + 26.0, y + 30.0, 9.0, 2.0, if on { PRI } else { rgb(0x56646E) });
+            if on { self.g.circle(x + 26.0, y + 30.0, 5.0, 0.0, PRI); }
+            self.g.text(&s.host, r(x + 50.0, y + 10.0, w - 66.0, 20.0), 14.0, F::Med, INK, Al::L);
+            self.g.text(match s.path { Path::Auto => "Automatic sign-in", Path::Gateway => "Gateway sign-in", Path::Portal => "Portal first" }, r(x + 50.0, y + 30.0, w - 66.0, 20.0), 13.0, F::Reg, MUTED, Al::L);
+            if on {
+                let (ix, iw) = (x + 16.0, w - 32.0);
+                let mut iy = y + 64.0;
+                self.g.text("Sign-in path", r(ix, iy, iw, 20.0), 14.0, F::Reg, INK, Al::L);
+                iy += 26.0;
+                let seg = (iw - 4.0) / 3.0;
+                for (k, (p, name)) in [(Path::Auto, "Automatic"), (Path::Gateway, "Gateway"), (Path::Portal, "Portal first")].into_iter().enumerate() {
+                    let b = r(ix + k as f32 * (seg + 2.0), iy, seg, 44.0);
+                    let sel = s.path == p;
+                    let c = [k == 0, k == 2, k == 2, k == 0];
+                    self.g.fill_corners(b, 8.0, c, if sel { PRI } else { white(0.8) });
+                    if self.a.hover == Some(Id::PathSel(p)) && !sel { self.g.fill_corners(b, 8.0, c, C(0x00283C, 0.06)); }
+                    if self.a.focus == Some(Id::PathSel(p)) && self.a.keys { self.g.ring(b.inset(2.0), 6.0, 2.0, if sel { rgb(0xFFFFFF) } else { DEEP }); }
+                    self.g.text(name, b, 14.0, F::Med, if sel { rgb(0xFFFFFF) } else { INK }, Al::Ce);
+                    self.hit(Id::PathSel(p), b, true);
+                }
+                iy += 50.0;
+                self.g.text(match s.path { Path::Auto => "Straight to the gateway, portal only if needed.", Path::Gateway => "Skips the portal. One sign-in.", Path::Portal => "May need a second sign-in." }, r(ix, iy, iw, 20.0), 13.0, F::Reg, INK2, Al::L);
+                iy += 34.0;
+                let bad = !self.a.pin.text.is_empty() && !vpn_core::proto::valid_pin(&self.a.pin.value());
+                self.g.text(if bad { "Trusted certificate: not a valid pin-sha256 value" } else { "Trusted certificate (optional)" }, r(ix, iy, iw, 20.0), 14.0, F::Reg, if bad { rgb(0x8C1010) } else { INK }, Al::L);
+                iy += 26.0;
+                self.field(Id::Pin, r(ix, iy, iw, 44.0), &self.a.pin, "pin-sha256:…", white(0.8));
+                if !locked { let b = r(ix - 12.0, iy + 48.0, 128.0, 44.0); self.button(Id::Remove, b, NONE, rgb(0x8C1010), "Remove server", 14.0); }
+            }
+            y += h + 8.0;
+        }
+        y += 8.0;
+        if self.a.adding {
+            self.field(Id::Draft, r(x, y, w - 88.0, 44.0), &self.a.draft, "vpn.yourcompany.com", white(0.8));
+            self.button(Id::Save, r(x + w - 80.0, y, 80.0, 44.0), PRI, rgb(0xFFFFFF), "Save", 14.0);
+        } else { self.small(Id::Add, x, y, "Add server"); }
+        y += 44.0;
+        if self.a.adding && self.a.draft_bad { self.g.text("That is not a valid server address.", r(x, y + 4.0, w, 20.0), 13.0, F::Reg, rgb(0x8C1010), Al::L); y += 24.0; }
+        self.g.pop();
+        self.max_scroll = (y - top - (self.h - 24.0 - 102.0)).max(0.0);
+        // Parts scrolled out of view cannot be clicked
+        let hits = self.hits.split_off(start);
+        self.hits.extend(hits.into_iter().filter(|h| h.r.y + h.r.h > view.y && h.r.y < view.y + view.h));
+    }
+
+    fn stats(&mut self, x: f32, w: f32) {
+        self.title(x, w, "Stats");
+        if self.a.view != View::Connected {
+            self.g.para("Live figures appear here once you connect.", x, 102.0, w, 15.0, 22.0, F::Reg, Some(INK2), Al::L);
+            return;
+        }
+        let (dn, up) = self.a.speed.back().copied().unwrap_or((0.0, 0.0));
+        let half = (w - 16.0) / 2.0;
+        for (i, (name, v, c)) in [("Download", dn, PRI), ("Upload", up, rgb(0xB4540A))].into_iter().enumerate() {
+            let sx = x + i as f32 * (half + 16.0);
+            self.g.fill(r(sx, 110.5, 14.0, 3.0), 1.5, c);
+            self.g.text(name, r(sx + 22.0, 102.0, half - 22.0, 20.0), 13.0, F::Reg, MUTED, Al::L);
+            let t = if v >= 100.0 { format!("{v:.0}") } else { format!("{v:.1}") };
+            self.g.text(&t, r(sx, 122.0, half, 32.0), 24.0, F::Reg, INK, Al::L);
+            self.g.text("Mbit/s", r(sx + self.g.width(&t, 24.0, F::Reg) + 6.0, 124.0, 60.0, 32.0), 13.0, F::Reg, MUTED, Al::L);
+        }
+        // Chart: one axis, last 60 seconds
+        let card = r(x, 170.0, w, 155.0);
+        self.g.fill(card, 8.0, white(CARD));
+        let top = nice(self.a.speed.iter().fold(0f32, |m, p| m.max(p.0).max(p.1)));
+        let (gx, gx2, gy, gb) = (x + 40.0, x + w - 16.0, card.y + 20.0, card.y + 108.0);
+        for (k, v) in [(0.0, top), (0.5, top / 2.0), (1.0, 0.0)] {
+            let ly = gy + (gb - gy) * k;
+            self.g.line((gx, ly), (gx2, ly), 1.0, rgb(0xB9CAD3));
+            self.g.text(&label(v), r(x + 2.0, ly - 8.0, 32.0, 16.0), 11.0, F::Reg, MUTED, Al::Ri);
+        }
+        self.g.text("1 min ago", r(gx, gb + 6.0, 80.0, 14.0), 11.0, F::Reg, MUTED, Al::L);
+        self.g.text("now", r(gx2 - 60.0, gb + 6.0, 60.0, 14.0), 11.0, F::Reg, MUTED, Al::Ri);
+        let n = self.a.speed.len();
+        let px = |i: usize| gx + (gx2 - gx) * (60 - n + i) as f32 / 59.0;
+        let py = |v: f32| gb - (gb - gy) * (v / top).min(1.0);
+        let at = self.a.chart_x.map(|m| ((m - gx) / (gx2 - gx) * 59.0).round().clamp(0.0, 59.0) as usize).filter(|i| *i + n >= 60);
+        if let Some(i) = at { let lx = gx + (gx2 - gx) * i as f32 / 59.0; self.g.line((lx, gy), (lx, gb), 1.0, rgb(0x56646E)); }
+        self.g.poly(&self.a.speed.iter().enumerate().map(|(i, p)| (px(i), py(p.1))).collect::<Vec<_>>(), 2.0, rgb(0xB4540A));
+        self.g.poly(&self.a.speed.iter().enumerate().map(|(i, p)| (px(i), py(p.0))).collect::<Vec<_>>(), 2.0, PRI);
+        if let Some(i) = at {
+            let p = self.a.speed[i + n - 60];
+            self.g.text(&format!("{} s ago: {:.1} down, {:.1} up", 59 - i, p.0, p.1), r(x, gb + 24.0, w, 18.0), 12.0, F::Reg, INK2, Al::Ce);
+        }
+        self.hit(Id::Chart, card, false);
+        let s = &self.a.sample;
+        let st = &self.a.status;
+        let or = |v: String| if v.is_empty() { "Unknown".to_string() } else { v };
+        let rows = [
+            ("Received / sent", format!("{} / {}", bytes(s.rx), bytes(s.tx))),
+            ("Latency", match self.a.latency { Some(Some(ms)) => format!("{ms} ms"), Some(None) => "No reply".into(), None => "Measuring".into() }),
+            ("Transport", or(st.transport.clone())),
+            ("Cipher (TLS)", or(st.cipher.clone())),
+            ("Adapter", format!("Wintun, MTU {}", s.mtu)),
+            ("DNS", s.dns.map_or("None".into(), |d| d.to_string())),
+            ("Routes", or(s.routes.clone())),
+            ("Device check (HIP)", if st.hip_requested { "Requested, not sent" } else { "Not requested" }.into()),
+        ];
+        for (i, (k, v)) in rows.into_iter().enumerate() {
+            let y = 341.0 + i as f32 * 27.0;
+            self.g.text(k, r(x, y, 140.0, 20.0), 14.0, F::Reg, MUTED, Al::L);
+            self.g.text(&v, r(x + 130.0, y, w - 130.0, 20.0), 14.0, F::Med, INK, Al::Ri);
+        }
+    }
+
+    fn log(&mut self, x: f32, w: f32) {
+        self.title(x, w, "Log");
+        let b = r(x, 102.0, w, self.h - 102.0 - 60.0);
+        self.g.fill(b, 8.0, white(CARD));
+        if self.a.focus == Some(Id::LogBox) && self.a.keys { self.g.ring(b, 8.0, 2.0, DEEP); }
+        let inner = r(b.x + 16.0, b.y + 12.0, b.w - 32.0, b.h - 24.0);
+        let hs: Vec<f32> = self.a.log.iter().map(|l| self.g.para(&l.1, 0.0, 0.0, inner.w, 12.0, 20.0, F::Mono, None, Al::L) + 4.0).collect();
+        let total: f32 = hs.iter().sum();
+        let max = (total - inner.h).max(0.0);
+        let mut y = inner.y - (max - self.a.scroll.min(max));
+        self.g.push(inner);
+        for (l, h) in self.a.log.iter().zip(&hs) {
+            if y + h > inner.y && y < inner.y + inner.h { self.g.para(&l.1, inner.x, y + 2.0, inner.w, 12.0, 20.0, F::Mono, Some(rgb(0x232B31)), Al::L); }
+            y += h;
+        }
+        self.g.pop();
+        self.max_scroll = max;
+        self.hit(Id::LogBox, b, true);
+        self.g.text("Cookies and sign-in links are never written here.", r(x, self.h - 44.0, w, 20.0), 13.0, F::Reg, INK2, Al::L);
+    }
+
+    fn settings(&mut self, x: f32, w: f32) {
+        self.title(x, w, "Settings");
+        self.g.fill(r(x, 102.0, w, 168.0), 8.0, white(CARD));
+        let c = &self.a.cfg;
+        for (i, (name, on)) in [("Stay signed in to Microsoft", c.keep), ("Start with Windows", c.boot), ("Look for updates daily", c.updates)].into_iter().enumerate() {
+            let y = 108.0 + i as f32 * 52.0;
+            let id = Id::Toggle(i as u8);
+            self.g.text(name, r(x + 16.0, y, w - 90.0, 52.0), 14.0, F::Reg, INK, Al::L);
+            let t = r(x + w - 64.0, y + 12.0, 48.0, 28.0);
+            if on { self.g.fill(t, 14.0, PRI); } else { self.g.ring(t, 14.0, 2.0, rgb(0x56646E)); }
+            self.g.circle(if on { t.x + 34.0 } else { t.x + 14.0 }, t.y + 14.0, 8.0, 0.0, if on { rgb(0xFFFFFF) } else { rgb(0x56646E) });
+            self.state(id, t, 14.0);
+            self.hit(id, r(x, y, w, 52.0), true);
+        }
+        if self.a.cfg.known { self.small(Id::Forget, x, 286.0, "Forget saved Microsoft sign-in"); }
+        else { self.g.text("No saved Microsoft sign-in", r(x, 286.0, w, 44.0), 14.0, F::Reg, INK2, Al::L); }
+        // Version and updates
+        let live = !matches!(self.a.view, View::Disconnected | View::Failed(..));
+        let (text, button) = match &self.a.update {
+            State::Unknown => (String::new(), "Check now"),
+            State::Checking => ("Asking GitHub.".into(), ""),
+            State::Latest => ("This is the newest version.".into(), "Check now"),
+            State::Available(r) => (format!("Version {} is available.{}", r.version, if live { " Updating ends your connection." } else { "" }), "Update"),
+            State::Downloading(v) => (format!("Downloading version {v}."), ""),
+            State::Approve => ("Approve the Windows prompt to finish.".into(), ""),
+            State::Failed(e) => (e.clone(), "Try again"),
+        };
+        let bw = if button.is_empty() { 0.0 } else { self.g.width(button, 14.0, F::Med).ceil() + 32.0 };
+        let tw = w - 32.0 - if bw > 0.0 { bw + 12.0 } else { 0.0 };
+        let th = if text.is_empty() { 0.0 } else { self.g.para(&text, 0.0, 0.0, tw, 13.0, 20.0, F::Reg, None, Al::L) };
+        let card = r(x, 346.0, w, (th + 44.0).max(68.0));
+        self.g.fill(card, 8.0, white(CARD));
+        let y = card.y + (card.h - 20.0 - th) / 2.0;
+        self.g.text(&format!("VPN Connect {}", crate::update::version()), r(x + 16.0, y, tw, 20.0), 14.0, F::Med, INK, Al::L);
+        if th > 0.0 { self.g.para(&text, x + 16.0, y + 20.0, tw, 13.0, 20.0, F::Reg, Some(if matches!(self.a.update, State::Failed(_)) { rgb(0x8C1010) } else { INK2 }), Al::L); }
+        if bw > 0.0 {
+            let go = matches!(self.a.update, State::Available(_));
+            self.button(Id::Update, r(x + w - 12.0 - bw, card.y + (card.h - 44.0) / 2.0, bw, 44.0), if go { PRI } else { white(0.7) }, if go { rgb(0xFFFFFF) } else { DEEP }, button, 14.0);
+        }
+    }
+}
+
+/// Axis top: 1, 2 or 5 times a power of ten, never below 1 Mbit/s
+fn nice(v: f32) -> f32 {
+    let v = v.max(1.0);
+    let p = 10f32.powf(v.log10().floor());
+    [1.0, 2.0, 5.0, 10.0].iter().map(|m| m * p).find(|t| *t >= v * 0.999).unwrap_or(10.0 * p)
+}
+fn label(v: f32) -> String { if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v:.1}") } }
+pub fn bytes(n: u64) -> String {
+    let f = n as f64;
+    if f >= 1e9 { format!("{:.2} GB", f / 1e9) } else if f >= 1e6 { format!("{:.0} MB", f / 1e6) } else { format!("{:.0} KB", f / 1e3) }
+}
