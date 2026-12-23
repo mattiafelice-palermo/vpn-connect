@@ -22,6 +22,9 @@ downloaded until you choose **Update**. The installer must match the SHA-256 che
 then asks for permission. Updating ends an active connection and keeps your settings. The daily check can be switched
 off in **Settings**. Running a newer `VPN-Connect-Setup.exe` by hand does the same.
 
+VPN Connect can stay open: setup closes it, which ends the connection, and opens it again afterwards. If a file
+cannot be replaced, setup puts the old version back and offers to try again.
+
 ## Closing
 
 Closing or minimising the window leaves the app, and any connection, running in the tray. To quit, right-click the
@@ -69,4 +72,4 @@ This checks the openconnect files against `payload\openconnect.sha256`, builds e
 To release: raise `version` in `Cargo.toml`, build, then publish the installer under a tag of the same version. The
 file name must stay the same, because the app looks for it.
 
-    gh release create v0.2.0 dist\VPN-Connect-Setup.exe --title "VPN Connect 0.2.0" --notes "What changed"
+    gh release create v0.2.1 dist\VPN-Connect-Setup.exe --title "VPN Connect 0.2.1" --notes "What changed"
