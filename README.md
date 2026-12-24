@@ -90,12 +90,14 @@ Changes from anyone else are reviewed before they are accepted.
 
 ## Privacy policy
 
-VPN Connect collects no usage data, and its developer receives nothing from it. It contacts only:
+VPN Connect collects no usage data, and its developer receives nothing from it. It contacts:
 
 - the VPN server you enter, to sign in and connect;
 - your VPN's own DNS server, to measure the latency shown under **Stats**, only while that page is open;
 - your organisation's sign-in service, usually Microsoft, whose page is shown while you sign in. The app also gets your
-  organisation's logo from it. [Microsoft's privacy statement](https://privacy.microsoft.com/privacystatement) applies;
+  organisation's logo from it. The page is shown by
+  Microsoft Edge WebView2, a part of Windows that may contact Microsoft by itself, for example to check for dangerous
+  sites. [Microsoft's privacy statement](https://privacy.microsoft.com/privacystatement) applies;
 - GitHub, once a day, to ask whether there is a newer version. This can be switched off in **Settings**.
   [GitHub's privacy statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement)
   applies.
