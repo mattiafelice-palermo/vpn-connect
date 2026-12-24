@@ -69,7 +69,33 @@ Needs Rust (MSVC toolchain) and Visual Studio Build Tools with the Windows SDK. 
 This checks the openconnect files against `payload\openconnect.sha256`, builds everything and writes
 `dist\VPN-Connect-Setup.exe`. Tests: `cargo test`.
 
-To release: raise `version` in `Cargo.toml`, build, then publish the installer under a tag of the same version. The
-file name must stay the same, because the app looks for it.
+GitHub does the same for every change, from this repository alone: see
+[the builds](https://github.com/mattiafelice-palermo/vpn-connect/actions/workflows/build.yml).
 
-    gh release create v0.2.1 dist\VPN-Connect-Setup.exe --title "VPN Connect 0.2.1" --notes "What changed"
+To release: raise `version` in `Cargo.toml`, then push a tag of the same version, such as `v1.2.3`. GitHub builds the
+installer and leaves a draft release. Add what changed and publish it. The file name must stay the same, because the
+app looks for it.
+
+## Code signing policy
+
+Releases are not code-signed yet. The project is preparing to apply to SignPath Foundation. Once it is accepted:
+free code signing provided by [SignPath.io](https://signpath.io), certificate by
+[SignPath Foundation](https://signpath.org).
+
+- Committers and reviewers: [mattiafelice-palermo](https://github.com/mattiafelice-palermo)
+- Approvers: [mattiafelice-palermo](https://github.com/mattiafelice-palermo)
+
+Only installers built by GitHub from a version tag of this repository are signed, and each one is approved by hand.
+Changes from anyone else are reviewed before they are accepted.
+
+## Privacy policy
+
+VPN Connect collects no usage data, and its developer receives nothing from it. It contacts only:
+
+- the VPN server you enter, to sign in and connect;
+- your VPN's own DNS server, to measure the latency shown under **Stats**, only while that page is open;
+- your organisation's sign-in service, usually Microsoft, whose page is shown while you sign in. The app also gets your
+  organisation's logo from it. [Microsoft's privacy statement](https://privacy.microsoft.com/privacystatement) applies;
+- GitHub, once a day, to ask whether there is a newer version. This can be switched off in **Settings**.
+  [GitHub's privacy statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement)
+  applies.

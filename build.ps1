@@ -1,5 +1,6 @@
 # Builds dist\VPN-Connect-Setup.exe. Needs Rust (MSVC) and the Windows SDK from Visual Studio Build Tools.
-param([switch]$Offline)
+# -Step Programs and -Step Setup do the two halves apart, so that the programs can be signed in between.
+param([switch]$Offline, [ValidateSet('All', 'Programs', 'Setup')][string]$Step = 'All')
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $extra = @(); if ($Offline) { $extra += '--offline' }
@@ -15,8 +16,11 @@ foreach ($line in Get-Content payload\openconnect.sha256) {
 $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
 $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$env:USERPROFILE=home", "--remap-path-prefix=$PSScriptRoot=src", "--remap-path-prefix=$cargo=cargo") -join [char]0x1f
 
-cargo build --release --locked @extra --bin vpn-connect --bin vpn-connect-service
-if ($LASTEXITCODE) { throw 'Build failed' }
+if ($Step -ne 'Setup') {
+    cargo build --release --locked @extra --bin vpn-connect --bin vpn-connect-service
+    if ($LASTEXITCODE) { throw 'Build failed' }
+}
+if ($Step -eq 'Programs') { return }
 
 $stage = Join-Path $target 'stage'
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }

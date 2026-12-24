@@ -1,0 +1,159 @@
+# Builds the installer from this repository alone, on a machine GitHub provides.
+# Every push and pull request: test and build. A tag such as v1.2.3: also sign (once SignPath is set up, see
+# .signpath/README.md) and leave a draft release with the installer. Publishing the draft is done by hand.
+name: Build
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  RUST: 1.96.1
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      signed: ${{ steps.plan.outputs.sign }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the version and whether to sign
+        id: plan
+        env:
+          ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw "The tag is $env:GITHUB_REF_NAME, but Cargo.toml says $version" }
+          $sign = if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:ORG) { 'true' } else { 'false' }
+          "version=$version", "sign=$sign" | Add-Content $env:GITHUB_OUTPUT
+          "Version $version, signing: $sign"
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install $env:RUST --profile minimal --no-self-update
+          if ($LASTEXITCODE) { throw 'Rust could not be installed' }
+          rustup default $env:RUST
+          cargo --version
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build the programs
+        run: .\build.ps1 -Step Programs
+
+      # The installer carries the two programs inside it, so they are signed before it is put together
+      - name: Upload the programs for signing
+        id: programs
+        if: steps.plan.outputs.sign == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-programs
+          path: |
+            target/release/vpn-connect.exe
+            target/release/vpn-connect-service.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Sign the programs
+        if: steps.plan.outputs.sign == 'true'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'vpn-connect' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: programs
+          github-artifact-id: ${{ steps.programs.outputs.artifact-id }}
+          output-artifact-directory: signed/programs
+          # Each request waits for a person to approve it
+          wait-for-completion-timeout-in-seconds: 3600
+
+      - name: Use the signed programs
+        if: steps.plan.outputs.sign == 'true'
+        run: |
+          foreach ($f in 'vpn-connect.exe', 'vpn-connect-service.exe') {
+            $s = Get-AuthenticodeSignature "signed\programs\$f"
+            if ($s.Status -ne 'Valid') { throw "${f}: $($s.Status) $($s.StatusMessage)" }
+            Copy-Item "signed\programs\$f" "target\release\$f" -Force
+          }
+
+      - name: Build the installer
+        run: .\build.ps1 -Step Setup
+
+      - name: Upload the installer
+        id: installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.plan.outputs.sign == 'true' && 'unsigned-installer' || 'installer' }}
+          path: dist/VPN-Connect-Setup.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Sign the installer
+        if: steps.plan.outputs.sign == 'true'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'vpn-connect' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.installer.outputs.artifact-id }}
+          output-artifact-directory: signed/installer
+          wait-for-completion-timeout-in-seconds: 3600
+
+      - name: Check the signed installer
+        if: steps.plan.outputs.sign == 'true'
+        run: |
+          $s = Get-AuthenticodeSignature signed\installer\VPN-Connect-Setup.exe
+          if ($s.Status -ne 'Valid') { throw "$($s.Status) $($s.StatusMessage)" }
+          $s.SignerCertificate.Subject
+
+      - name: Upload the signed installer
+        if: steps.plan.outputs.sign == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer
+          path: signed/installer/VPN-Connect-Setup.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  # Only this job may write to the repository, and it runs none of the project's code
+  draft:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: installer
+      - name: Leave a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SIGNED: ${{ needs.build.outputs.signed }}
+        run: |
+          sum=$(sha256sum VPN-Connect-Setup.exe | cut -d' ' -f1)
+          if [ "$SIGNED" = true ]; then s="Code signed by SignPath Foundation."; else s="This installer is not code-signed."; fi
+          printf 'What changed: (fill in before publishing)\n\n%s\n\nBuilt by GitHub from this tag: %s\n\nSHA-256: `%s`\n' \
+            "$s" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" "$sum" > notes.md
+          gh release create "$GITHUB_REF_NAME" VPN-Connect-Setup.exe --draft --verify-tag --title "VPN Connect ${GITHUB_REF_NAME#v}" --notes-file notes.md
