@@ -296,6 +296,12 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
     let Ok(h) = RegisterServiceCtrlHandlerExW(PCWSTR(wide(SERVICE_NAME).as_ptr()), Some(control), None) else { return };
     let _ = STATUS.set(h.0 as isize);
     let dir = std::env::current_exe().unwrap().parent().unwrap().join("openconnect");
+    // An update cannot remove the files of the app that was still running from them
+    for d in [dir.parent().unwrap(), &dir] {
+        for f in std::fs::read_dir(d).into_iter().flatten().flatten().map(|f| f.path()) {
+            if f.extension().is_some_and(|e| e.to_string_lossy().strip_prefix("old").is_some_and(|n| n.parse::<u8>().is_ok())) { let _ = std::fs::remove_file(f); }
+        }
+    }
     init(dir);
     report(SERVICE_RUNNING);
     thread::spawn(|| if serve(PIPE_NAME).is_err() { stop() });

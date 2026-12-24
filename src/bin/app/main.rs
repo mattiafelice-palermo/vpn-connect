@@ -61,7 +61,9 @@ pub enum Msg {
     Forgotten(u32, bool),
     Network,
     Checked(bool, std::result::Result<Option<update::Release>, String>),
+    Got(f32),
     Approve,
+    Installing,
     Updated(std::result::Result<bool, String>),
 }
 
@@ -141,6 +143,9 @@ pub struct App {
     pub why: String,
     pub next: Option<Instant>,
     pub update: update::State,
+    /// The files are being replaced, so nothing may connect. Then whether the VPN was on before.
+    pub updating: bool,
+    pub was_on: bool,
     tray_on: Option<bool>,
 }
 
@@ -150,6 +155,9 @@ thread_local! {
 }
 /// Windows calls back into the window during some calls; those nested calls find the state in use and are skipped.
 fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> { APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f))) }
+
+/// Without Windows' own opening and closing animation, one window can replace another unseen.
+fn plain_swap(h: HWND, on: bool) { unsafe { let _ = DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &(on as i32) as *const _ as _, 4); } }
 
 fn work_area(h: HWND) -> RECT {
     let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -252,7 +260,7 @@ impl App {
     }
     /// Nothing is shown while the app itself is in front, because it says the same.
     fn toast(&mut self, title: &str, text: &str, problem: bool) {
-        if self.quitting || self.cfg.silent && !problem || self.visible() && unsafe { GetForegroundWindow() } == self.h { return; }
+        if self.quitting || self.updating || self.cfg.silent && !problem || self.visible() && unsafe { GetForegroundWindow() } == self.h { return; }
         #[cfg(feature = "demo")]
         self.note(format!("TOAST {title} | {text}"));
         #[cfg(feature = "demo")]
@@ -263,6 +271,8 @@ impl App {
         let d = d.into();
         self.close_browser();
         self.note(format!("{t}: {d}"));
+        // The service stops for the new version
+        if self.updating { return self.go(View::Disconnected); }
         if self.want && !self.quitting && !matches!(t, "Sign-in refused" | "Sign-in needed") { return self.again(d); }
         self.want = false;
         self.auto = false;
@@ -296,6 +306,7 @@ impl App {
         self.timer(T_RETRY, if self.visible() { left.as_millis().min(1000) } else { left.as_millis() } as u32 + 10);
         self.redraw();
     }
+    fn wanted(&self) -> bool { matches!(self.view, View::Checking | View::Signin | View::Connecting(_) | View::Connected | View::Waiting) }
     /// The person does not want to wait for the countdown.
     fn hurry(&mut self) {
         if self.view != View::Waiting || self.next.is_none() { return; }
@@ -319,7 +330,7 @@ impl App {
 
     // ---- connecting ----
     fn connect(&mut self) {
-        if !matches!(self.view, View::Disconnected | View::Failed(..)) { return; }
+        if self.updating || !matches!(self.view, View::Disconnected | View::Failed(..)) { return; }
         self.want = false;
         self.auto = false;
         self.tries = 0;
@@ -487,11 +498,22 @@ impl App {
                 };
                 self.redraw();
             }
+            Msg::Got(k) => { if let update::State::Downloading(_, p) = &mut self.update { *p = k; } self.redraw(); }
+            Msg::Installing => {
+                self.note("Installer started");
+                self.update = update::State::Installing;
+                self.was_on = self.wanted();
+                self.updating = true;
+                self.disconnect();
+                self.redraw();
+            }
             Msg::Approve => { self.update = update::State::Approve; self.redraw(); }
             Msg::Updated(r) => {
+                // This window keeps saying "Updating" until the new one covers it
+                if r == Ok(true) { return self.hand_over(); }
+                self.updating = false;
                 self.update = match r {
-                    // The installer now asks this app to quit
-                    Ok(true) => { self.note("Installer started"); update::State::Approve }
+                    Ok(true) => return,
                     Ok(false) => update::State::Failed("Update cancelled.".into()),
                     Err(e) => { self.note(format!("Update: {e}")); update::State::Failed(e) }
                 };
@@ -521,8 +543,29 @@ impl App {
     /// Every few hours: looks for an update if the last look was a day ago.
     fn daily(&mut self) {
         self.timer(T_UPDATE, 6 * 3600 * 1000);
-        let idle = matches!(self.update, update::State::Unknown | update::State::Latest | update::State::Failed(_));
+        let idle = matches!(self.update, update::State::Unknown | update::State::Latest | update::State::Updated | update::State::Failed(_));
         if self.cfg.updates && idle && now().saturating_sub(self.cfg.checked) > 86400 { update::check(false); }
+    }
+
+    /// The files are in place. The new version opens exactly where this one is and then closes it.
+    fn hand_over(&mut self) {
+        let mut at = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        let mut r = RECT::default();
+        let mut args = vec![format!("--from={}", self.h.0 as isize), format!("--page={}", self.page as u8)];
+        unsafe {
+            let _ = GetWindowPlacement(self.h, &mut at);
+            let _ = GetWindowRect(self.h, &mut r);
+            if IsZoomed(self.h).as_bool() { r = at.rcNormalPosition; args.push("--max".into()); }
+            args.push(format!("--at={},{},{},{}", r.left, r.top, r.right - r.left, r.bottom - r.top));
+            if !self.visible() { args.push("--tray".into()); } else if GetForegroundWindow() != self.h { args.push("--behind".into()); }
+            // For the version after this one, which can bring the connection back
+            if self.was_on { args.push("--vpn-was-on".into()); }
+            plain_swap(self.h, true);
+        }
+        match std::process::Command::new(config::exe()).args(args).spawn() {
+            Ok(p) => { self.note("New version started"); unsafe { let _ = AllowSetForegroundWindow(p.id()); } }
+            Err(e) => { self.updating = false; self.note(format!("Update: {e}")); self.update = update::State::Failed("The new version is installed. Quit and open VPN Connect again to use it.".into()); self.redraw(); }
+        }
     }
 
     // ---- window ----
@@ -793,8 +836,8 @@ impl App {
                 if n == 0 && !self.cfg.keep && self.browser.is_none() { for id in self.cfg.saved() { browser::forget(id); } }
             }
             Id::Update => match self.update.clone() {
-                update::State::Available(r) => { self.update = update::State::Downloading(r.version.clone()); self.note(format!("Downloading version {}", r.version)); update::install(r, self.h.0 as isize) }
-                update::State::Checking | update::State::Downloading(_) | update::State::Approve => {}
+                update::State::Available(r) => { self.update = update::State::Downloading(r.version.clone(), 0.0); self.note(format!("Downloading version {}", r.version)); update::install(r, self.h.0 as isize) }
+                update::State::Checking | update::State::Downloading(..) | update::State::Approve | update::State::Installing => {}
                 _ => { self.update = update::State::Checking; update::check(true) }
             },
             Id::Forget => if self.browser.is_none() { for id in self.cfg.saved() { browser::forget(id); } },
@@ -1107,11 +1150,16 @@ fn main() -> Result<()> {
     unsafe {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let cb = args.iter().find(|a| a.starts_with("globalprotectcallback:"));
+        let has = |a: &str| args.iter().any(|x| x == a);
+        let of = |k: &str| args.iter().find_map(|a| a.strip_prefix(k));
+        // The version before this one, still open and waiting to be replaced
+        let from = of("--from=").and_then(|v| v.parse::<isize>().ok()).map(|v| HWND(v as _));
+        config::exe();
         // A separate data folder (used for tests) also means a separate instance
         let name = wide(&std::env::var("VPN_CONNECT_DATA").map_or("VpnConnectWindow".into(), |d| format!("VpnConnectWindow-{}", d.replace(['\\', '/', ':'], "_"))));
         let class = PCWSTR(name.as_ptr());
         let _one = CreateMutexW(None, false, class)?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        if GetLastError() == ERROR_ALREADY_EXISTS && from.is_none() {
             if let Ok(h) = FindWindowW(class, None) {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
                 match cb {
@@ -1143,7 +1191,7 @@ fn main() -> Result<()> {
             h, child, menu, gfx: None, page: Page::Connect, view: View::Disconnected, hover: None, down: None, focus: None, keys: false, scroll: 0.0, max_scroll: 0.0,
             paste: Edit { secret: true, ..Default::default() }, pin: Edit::default(), draft: Edit::default(), draft_bad: false, adding: false, external: false, page_host: String::new(),
             base_w: MIN.0, open: false, before: RECT::default(), anim: None, hits: vec![], status: Status::default(), speed: VecDeque::new(), motion: Motion::new(), born: Instant::now(), turned: Instant::now(), headed: Instant::now(), said: Instant::now(), moved: Instant::now(), drawn: Page::Connect, live: R::default(), sample: Default::default(), last: None, latency: None, ticks: 0,
-            log: VecDeque::new(), chart_x: None, gen: 0, stage: Stage::Gateway, gateway: String::new(), start: None, browser: None, link: None, quitting: false, want: false, auto: false, tries: 0, outage: false, lost: false, told: false, online: true, why: String::new(), next: None, update: update::State::Unknown, tray_on: None, cfg,
+            log: VecDeque::new(), chart_x: None, gen: 0, stage: Stage::Gateway, gateway: String::new(), start: None, browser: None, link: None, quitting: false, want: false, auto: false, tries: 0, outage: false, lost: false, told: false, online: true, why: String::new(), next: None, update: update::State::Unknown, updating: false, was_on: false, tray_on: None, cfg,
         };
         let pin = app.cfg.server().pin.clone();
         app.pin.set(&pin);
@@ -1158,7 +1206,29 @@ fn main() -> Result<()> {
         app.drawn = app.page;
         for t in [&mut app.turned, &mut app.headed, &mut app.said, &mut app.moved] { *t = Instant::now() - Duration::from_secs(9); }
         APP.with(|a| *a.borrow_mut() = Some(app));
-        if !args.iter().any(|a| a == "--tray") { let _ = ShowWindow(h, SW_SHOWNORMAL); } else { with(|a| a.slim()); }
+        if from.is_some() {
+            if let [x, y, w, t] = of("--at=").unwrap_or("").split(',').filter_map(|n| n.parse::<i32>().ok()).collect::<Vec<_>>()[..] { let _ = SetWindowPos(h, None, x, y, w, t, SWP_NOZORDER | SWP_NOACTIVATE); }
+            with(|a| {
+                if let Some(p) = [Page::Connect, Page::Servers, Page::Stats, Page::Log, Page::Settings].into_iter().find(|p| of("--page=") == Some(&(*p as u8).to_string())) { a.page = p; a.drawn = p; }
+                a.update = update::State::Updated;
+                a.note(format!("Updated to version {}", update::version()));
+                a.was_on = has("--vpn-was-on");
+                if a.was_on { a.note("The VPN was on before the update"); }
+            });
+            plain_swap(h, true);
+        }
+        if has("--tray") { with(|a| a.slim()); }
+        else if let Some(old) = from.filter(|_| has("--behind")) { let _ = SetWindowPos(h, Some(old), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); }
+        else { let _ = ShowWindow(h, if has("--max") { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL }); }
+        if let Some(old) = from {
+            // Fully drawn first, so that nothing flickers when the old window goes
+            let _ = UpdateWindow(h);
+            for _ in 0..3 { let _ = DwmFlush(); }
+            let mut n = [0u16; 256];
+            let len = GetClassNameW(old, &mut n) as usize;
+            if n[..len] == name[..name.len() - 1] { let _ = PostMessageW(Some(old), WM_LEAVE, WPARAM(0), LPARAM(0)); }
+            plain_swap(h, false);
+        }
         let mut m = MSG::default();
         let mut last = Instant::now();
         let mut quick = false;
@@ -1209,6 +1279,7 @@ fn demo(a: &mut App) {
         "servers" => a.page = Page::Servers,
         "servers2" => { a.page = Page::Servers; a.adding = true; a.draft_bad = true; a.draft.set("not a host"); a.cfg.servers.push(config::Server::new("vpn.example.com".into())); }
         "accounts" => { a.page = Page::Servers; let s = &mut a.cfg.servers[0]; s.accounts = ["me@example.com", "admin@example.com", ""].iter().enumerate().map(|(i, u)| config::Account { id: i as u32, user: u.to_string(), known: true }).collect(); s.account = 1; }
+        "servers-on" => { a.page = Page::Servers; a.view = View::Connected; a.cfg.servers[0].accounts[0].user = "firstname.lastname@example.com".into(); }
         "waiting" => { a.view = View::Waiting; a.why = "The server could not be reached.".into(); a.next = Some(Instant::now() + Duration::from_secs(20)); }
         "offline" => { a.view = View::Waiting; a.online = false; a.next = Some(Instant::now() + Duration::from_secs(20)); }
         "log" => a.page = Page::Log,

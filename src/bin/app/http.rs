@@ -37,6 +37,10 @@ pub fn pin_of(cert: *const CERT_CONTEXT) -> Option<String> {
 
 /// HTTPS only. With a pin, the server must present exactly that key, checked before any form data is sent.
 pub fn request(url: &str, form: Option<&str>, agent: &str, pin: Option<&str>, max: usize) -> std::result::Result<(u32, Vec<u8>), NetErr> {
+    request_with(url, form, agent, pin, max, |_, _| {})
+}
+/// Also tells how many bytes have come, of how many (0 when the server does not say).
+pub fn request_with(url: &str, form: Option<&str>, agent: &str, pin: Option<&str>, max: usize, seen: impl Fn(usize, usize)) -> std::result::Result<(u32, Vec<u8>), NetErr> {
     let rest = url.strip_prefix("https://").ok_or(NetErr::Other("Only secure addresses are supported.".into()))?;
     let (auth, path) = rest.find(['/', '?']).map_or((rest, "/".to_string()), |i| (&rest[..i], if rest[i..].starts_with('?') { format!("/{}", &rest[i..]) } else { rest[i..].into() }));
     let (host, port) = auth.split_once(':').map_or((auth, 443), |(a, p)| (a, p.parse().unwrap_or(443)));
@@ -67,12 +71,15 @@ pub fn request(url: &str, form: Option<&str>, agent: &str, pin: Option<&str>, ma
         WinHttpReceiveResponse(r.0, std::ptr::null_mut()).map_err(err)?;
         let (mut status, mut n) = (0u32, 4u32);
         WinHttpQueryHeaders(r.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, None, Some(&mut status as *mut _ as _), &mut n, std::ptr::null_mut()).map_err(err)?;
+        let (mut size, mut n) = (0u32, 4u32);
+        let _ = WinHttpQueryHeaders(r.0, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, None, Some(&mut size as *mut _ as _), &mut n, std::ptr::null_mut());
         let (mut out, mut buf) = (vec![], [0u8; 8192]);
         loop {
             let mut n = 0;
             WinHttpReadData(r.0, buf.as_mut_ptr() as _, buf.len() as u32, &mut n).map_err(err)?;
             if n == 0 { break; }
             out.extend_from_slice(&buf[..n as usize]);
+            seen(out.len(), size as usize);
             if out.len() > max { return Err(NetErr::Other("The server sent too much data.".into())); }
         }
         Ok((status, out))

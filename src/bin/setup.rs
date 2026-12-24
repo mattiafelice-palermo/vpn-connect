@@ -25,15 +25,15 @@ fn target() -> PathBuf { known(&FOLDERID_ProgramFiles).join(NAME) }
 fn shortcut() -> PathBuf { known(&FOLDERID_CommonPrograms).join("VPN Connect.lnk") }
 
 /// Asks a running app to disconnect and quit, then waits for it. Ends it only if it does not answer.
-fn close_app(dir: &Path) {
+fn close_app(dir: &Path, keep: u32) {
     let exe = dir.join("vpn-connect.exe");
-    let pids = running(|p| same(p, &exe));
+    let pids: Vec<u32> = running(|p| same(p, &exe)).into_iter().filter(|p| *p != keep).collect();
     if pids.is_empty() { return; }
     step("Closing VPN Connect and ending its connection");
     // It gives its own disconnect up to 25 seconds. A copy without a window here, such as one of another
     // person signed in to this PC, cannot be asked.
     let asked = ask_to_quit(&pids);
-    finish(|p| same(p, &exe), if asked { 30 } else { 5 });
+    finish(|p| same(p, &exe), if asked { 30 } else { 5 }, keep);
 }
 fn ask_to_quit(pids: &[u32]) -> bool {
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
@@ -54,10 +54,10 @@ fn ours(p: &Path, dir: &Path) -> bool {
     p.to_string_lossy().to_lowercase().starts_with(&format!("{}\\", dir.display()).to_lowercase()) && !std::env::current_exe().is_ok_and(|me| same(p, &me))
 }
 /// Waits until these programs have exited, and ends those that have not after `secs`.
-fn finish(which: impl Fn(&Path) -> bool, secs: u64) {
+fn finish(which: impl Fn(&Path) -> bool, secs: u64, keep: u32) {
     let end = Instant::now() + Duration::from_secs(secs);
     loop {
-        let left = running(&which);
+        let left: Vec<u32> = running(&which).into_iter().filter(|p| *p != keep).collect();
         if left.is_empty() { return; }
         if Instant::now() > end {
             for p in left { unsafe { if let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, p) { let _ = TerminateProcess(h, 1); WaitForSingleObject(h, 5000); let _ = CloseHandle(h); } } }
@@ -158,7 +158,7 @@ fn copy_files(dir: &Path) -> Res {
             if to.exists() {
                 // One left by an earlier update may still be in use
                 let free = (0..20).map(|i| side(to, &format!("old{i}"))).find(|p| fs::remove_file(p).is_ok() || !p.exists()).ok_or("Old files could not be removed. Restart Windows and try again.")?;
-                patient(|| fs::rename(to, &free)).ctx(&format!("{} is in use by another program", to.display()))?;
+                patient(|| fs::rename(to, &free)).map_err(|_| format!("{} is in use by another program. Restart Windows and try again.", to.file_name().unwrap().to_string_lossy()))?;
                 old = Some(free);
             }
             swapped.push((to, old));
@@ -182,17 +182,18 @@ fn patient(mut f: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     f()
 }
 /// Ends everything that runs from the folder, in the order that lets the connection close cleanly.
-fn close_all(dir: &Path) -> Res {
-    close_app(dir);
+/// `keep` is the app that runs this update. It stays open and starts the new version itself; its file is only renamed.
+fn close_all(dir: &Path, keep: u32) -> Res {
+    close_app(dir, keep);
     step("Stopping the background service");
     unsafe { if let Some(s) = open_service() { stop_service(&s)?; } }
     // Windows calls a service stopped slightly before its program has exited
-    finish(|p| ours(p, dir), 10);
+    finish(|p| ours(p, dir), 10, keep);
     Ok(())
 }
-fn install(dir: &Path) -> Res {
+fn install(dir: &Path, keep: u32) -> Res {
     if FILES.is_empty() { return Err("This setup file was built without its contents. Use build.ps1.".into()); }
-    close_all(dir)?;
+    close_all(dir, keep)?;
     copy_files(dir)?;
     step("Finishing");
     unsafe {
@@ -202,7 +203,8 @@ fn install(dir: &Path) -> Res {
     }
 }
 fn uninstall(dir: &Path) -> Res {
-    close_all(dir)?;
+    close_all(dir, 0)?;
+    let _ = fs::remove_file(dir.join("update-error.txt"));
     unsafe {
         if let Some(s) = open_service() { DeleteService(s.0).ctx("The background service could not be removed")?; }
         let _ = fs::remove_file(shortcut());
@@ -233,6 +235,12 @@ fn remove_self(dir: &Path) {
 /// Starts the app as the normal user, not with this installer's administrator rights.
 fn launch(dir: &Path) {
     let _ = std::process::Command::new(known(&FOLDERID_Windows).join("explorer.exe")).arg(dir.join("vpn-connect.exe")).spawn();
+}
+
+/// Leaves the reason of a failure where only administrators can write and the app can read.
+fn tell(dir: &Path, r: &Res) {
+    let f = dir.join("update-error.txt");
+    let _ = match r { Err(e) => fs::write(f, e), Ok(()) => fs::remove_file(f) };
 }
 
 static STEP: Mutex<&str> = Mutex::new("");
@@ -268,7 +276,10 @@ fn progress(title: PCWSTR, work: impl FnOnce() -> Res + Send) -> Res {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |a: &str| args.iter().any(|x| x == a);
-    let quiet = has("--quiet");
+    // The app shows the progress of its own update, so there is no window here
+    let app: Option<u32> = args.iter().find_map(|a| a.strip_prefix("--inapp=")).and_then(|v| v.parse().ok());
+    let keep = app.unwrap_or(0);
+    let quiet = has("--quiet") || app.is_some();
     // Started by the app itself, where the person already chose to update
     let update = has("--update");
     unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
@@ -284,9 +295,10 @@ fn main() {
         let d = Path::new(d);
         let mut sd = PSECURITY_DESCRIPTOR::default();
         unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(SDDL, SDDL_REVISION_1, &mut sd, None).expect("SDDL"); }
-        let work = || { close_app(d); step("Stopping the background service"); finish(|p| ours(p, d), 3); copy_files(d) };
+        let work = || { close_app(d, keep); step("Stopping the background service"); finish(|p| ours(p, d), 3, keep); copy_files(d) };
         let r = if quiet { work() } else { progress(w!("Installing VPN Connect"), work) };
         if let Err(e) = &r { let _ = fs::write(d.join("error.txt"), e); }
+        if app.is_some() { tell(d, &r); }
         std::process::exit(r.is_err() as i32);
     }
     let dir = target();
@@ -298,9 +310,10 @@ fn main() {
         let note = if open { "\n\nVPN Connect is open. Setup closes it first, which ends any active connection, and opens it again afterwards." } else { "" };
         if !ask(&format!("Install VPN Connect {} in\n{}?\n\nThis adds the app, a background service that runs openconnect, and a Start menu entry.{note}", env!("CARGO_PKG_VERSION"), dir.display()), MB_OKCANCEL | MB_ICONINFORMATION) { return; }
     }
-    let work = || if remove { uninstall(&dir) } else { install(&dir) };
+    let work = || if remove { uninstall(&dir) } else { install(&dir, keep) };
     loop {
         let r = if quiet { work() } else { progress(if remove { w!("Removing VPN Connect") } else { w!("Installing VPN Connect") }, work) };
+        if app.is_some() { tell(&dir, &r); }
         let Err(e) = r else { break };
         if quiet || !ask(&format!("Setup could not finish.\n\n{e}"), MB_RETRYCANCEL | MB_ICONERROR) {
             // The version that was there still works

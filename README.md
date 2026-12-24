@@ -19,10 +19,11 @@ and stops by itself about a minute after the connection ends. Remove it from Win
 
 The app asks GitHub once a day whether this project has a newer release, and shows it under **Settings**. Nothing is
 downloaded until you choose **Update**. The installer must match the SHA-256 checksum GitHub lists for it, and Windows
-then asks for permission. Updating ends an active connection and keeps your settings. The daily check can be switched
-off in **Settings**. Running a newer `VPN-Connect-Setup.exe` by hand does the same.
+then asks for permission. The app stays open and shows the progress, then the new version takes its place. Updating
+ends an active connection and keeps your settings. The daily check can be switched off in **Settings**.
 
-VPN Connect can stay open: setup closes it, which ends the connection, and opens it again afterwards. If a file
+Running a newer `VPN-Connect-Setup.exe` by hand works too. VPN Connect can stay open: setup closes it, which ends the
+connection, and opens it again afterwards. If a file
 cannot be replaced, setup puts the old version back and offers to try again.
 
 ## Closing

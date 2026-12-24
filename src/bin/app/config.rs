@@ -91,7 +91,11 @@ fn get(key: &str) -> Option<String> {
         Some(String::from_utf16_lossy(&b[..(n as usize / 2).saturating_sub(1)]))
     }
 }
-fn exe() -> String { std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default() }
+/// Asked for once at the start, because an update renames the file of the running program.
+pub fn exe() -> String {
+    static EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()).clone()
+}
 
 pub fn set_boot(on: bool) {
     const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";

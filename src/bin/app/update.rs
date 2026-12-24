@@ -2,7 +2,7 @@
 use crate::{config, http, post, Msg};
 use std::{io::Write, os::windows::fs::OpenOptionsExt, path::Path};
 use vpn_core::wide;
-use windows::{core::*, Win32::{Foundation::*, Security::Cryptography::*, System::Com::*, UI::{Shell::*, WindowsAndMessaging::*}}};
+use windows::{core::*, Win32::{Foundation::*, Security::Cryptography::*, System::{Com::*, Threading::*}, UI::{Shell::*, WindowsAndMessaging::*}}};
 
 const REPO: &str = "mattiafelice-palermo/vpn-connect";
 const FILE: &str = "VPN-Connect-Setup.exe";
@@ -14,7 +14,7 @@ pub struct Release { pub version: String, url: String, sha256: String }
 
 /// What the Settings page shows.
 #[derive(Clone, PartialEq, Debug)]
-pub enum State { Unknown, Checking, Latest, Available(Release), Downloading(String), Approve, Failed(String) }
+pub enum State { Unknown, Checking, Latest, Available(Release), Downloading(String, f32), Approve, Installing, Updated, Failed(String) }
 
 #[cfg(not(feature = "demo"))]
 fn env(_: &str) -> Option<String> { None }
@@ -61,11 +61,18 @@ fn sha256(b: &[u8]) -> String {
     h.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Downloads, compares the checksum, then starts the installer, for which Windows asks permission.
+/// Downloads, compares the checksum, then runs the installer without a window of its own. Windows asks permission.
+/// The app stays open meanwhile and hands over to the new version at the end.
 pub fn install(r: Release, owner: isize) {
     std::thread::spawn(move || {
         let go = || -> Res<bool> {
-            let (code, b) = http::request(&r.url, None, AGENT, env("VPN_CONNECT_UPDATE_PIN").as_deref(), 100 << 20).map_err(|e| e.text())?;
+            let (code, b) = {
+                let told = std::cell::Cell::new(0);
+                http::request_with(&r.url, None, AGENT, env("VPN_CONNECT_UPDATE_PIN").as_deref(), 100 << 20, |n, of| {
+                    let p = if of > 0 { n * 100 / of } else { 0 };
+                    if p > told.get() { told.set(p); post(Msg::Got(p as f32 / 100.0)); }
+                })
+            }.map_err(|e| e.text())?;
             if code != 200 { return Err(format!("The download failed with error {code}.")); }
             if sha256(&b) != r.sha256 { return Err("The download did not match its checksum, so it was deleted.".into()); }
             let dir = config::dir().join("update");
@@ -86,19 +93,41 @@ pub fn install(r: Release, owner: isize) {
     });
 }
 
-/// False when the Windows prompt was declined.
+/// Waits until the installer is done. False when the Windows prompt was declined.
 fn run(file: &Path, owner: isize) -> Res<bool> {
-    if let Some(v) = env("VPN_CONNECT_UPDATE_RUN") { return Ok(v == "yes"); }
+    let mut args = format!("--update --inapp={}", std::process::id());
+    if let Some(v) = env("VPN_CONNECT_UPDATE_RUN") {
+        match v.as_str() {
+            "yes" => { post(Msg::Installing); loop { std::thread::park(); } }
+            "no" => return Ok(false),
+            // A test folder instead of the real one, without administrator rights
+            d => args += &format!(" --files \"{d}\""),
+        }
+    }
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let (f, p) = (wide(&file.display().to_string()), wide("--update"));
-        let mut i = SHELLEXECUTEINFOW { cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI, hwnd: HWND(owner as _), lpFile: PCWSTR(f.as_ptr()), lpParameters: PCWSTR(p.as_ptr()), nShow: SW_SHOWNORMAL.0, ..Default::default() };
+        let (f, p) = (wide(&file.display().to_string()), wide(&args));
+        let mut i = SHELLEXECUTEINFOW { cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS, hwnd: HWND(owner as _), lpFile: PCWSTR(f.as_ptr()), lpParameters: PCWSTR(p.as_ptr()), nShow: SW_SHOWNORMAL.0, ..Default::default() };
         let r = ShellExecuteExW(&mut i);
         CoUninitialize();
         match r {
-            Ok(()) => Ok(true),
+            Ok(()) => { post(Msg::Installing); finished(i.hProcess) }
             Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(false),
             Err(e) => Err(format!("The installer could not start: {}", e.message())),
+        }
+    }
+}
+
+fn finished(p: HANDLE) -> Res<bool> {
+    unsafe {
+        let mut code = 1;
+        let done = WaitForSingleObject(p, 180_000) == WAIT_OBJECT_0 && GetExitCodeProcess(p, &mut code).is_ok();
+        let _ = CloseHandle(p);
+        if !done { return Err("Setup is taking too long. Restart Windows and try again.".into()); }
+        match code {
+            0 => Ok(true),
+            2 => Err("Setup is already running.".into()),
+            _ => Err(std::fs::read_to_string(Path::new(&config::exe()).with_file_name("update-error.txt")).unwrap_or("Setup could not finish.".into())),
         }
     }
 }

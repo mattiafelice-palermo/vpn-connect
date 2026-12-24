@@ -134,7 +134,7 @@ impl P<'_> {
         let w = (main - 84.0 - 72.0).min(420.0);
         let x = 84.0 + (main - 84.0 - w) / 2.0;
         let cx = x + w / 2.0;
-        let v = &self.a.view;
+        let v = if self.a.updating { &View::Disconnecting } else { &self.a.view };
         let busy = matches!(v, View::Checking | View::Signin | View::Connecting(_) | View::Waiting);
         let solid = matches!(v, View::Disconnected | View::Failed(..));
         let (tile, tink, head, line, style) = match v {
@@ -157,7 +157,7 @@ impl P<'_> {
         let (l0, l1) = (x + 88.0, x + w - 88.0);
         let way = r(l0 - 4.0, 116.0, l1 - l0 + 8.0, 12.0);
         let whole = self.m().num(K::Solid, None, if style == 0 { 1.0 } else { 0.0 }, 520.0, way);
-        let going = matches!(v, View::Checking | View::Connecting(_)) && self.m().allowed();
+        let going = (self.a.updating || matches!(v, View::Checking | View::Connecting(_))) && self.m().allowed();
         let flow = if going { self.m().again(way); self.m().secs(self.a.born) * 7.0 % 3.0 } else { 0.0 };
         let mid = l0 + (l1 - l0) * whole;
         self.g.hline(l0, mid, 122.0, 4.0, 0, 0.0, line);
@@ -171,6 +171,7 @@ impl P<'_> {
             View::Connecting(s) => ("Connecting", ["Contacting the gateway.", "Starting the tunnel.", "Setting routes and DNS."][(*s).min(2) as usize].into()),
             View::Connected => ("Connected", String::new()),
             View::Waiting => ("Reconnecting", self.a.waiting()),
+            View::Disconnecting if self.a.updating => ("Updating", "The VPN is off until the new version is in place.".into()),
             View::Disconnecting => ("Disconnecting", "Restoring your routes and DNS.".into()),
             View::Failed(t, d) => (*t, d.clone()),
         };
@@ -239,7 +240,7 @@ impl P<'_> {
                 self.g.text(&t, r(x + 120.0, ry, w - 136.0, 20.0), 14.0, F::Med, INK, Al::Ri);
             }
         }
-        let label = match v { View::Disconnected if none => "Add server", View::Disconnected => "Connect", View::Connected => "Disconnect", View::Disconnecting => "Disconnecting", View::Failed(t, _) if *t == "Sign-in refused" => "Sign in again", View::Failed("Sign-in needed", _) => "Sign in", View::Failed(..) => "Try again", _ => "Cancel" };
+        let label = match v { View::Disconnected if none => "Add server", View::Disconnected => "Connect", View::Connected => "Disconnect", View::Disconnecting if self.a.updating => "Updating", View::Disconnecting => "Disconnecting", View::Failed(t, _) if *t == "Sign-in refused" => "Sign in again", View::Failed("Sign-in needed", _) => "Sign in", View::Failed(..) => "Try again", _ => "Cancel" };
         self.g.enter(shown, (1.0 - shown) * 14.0);
         let mut b = r(x, self.h - 76.0, w, 48.0);
         let foot = over(b, 6.0);
@@ -280,7 +281,9 @@ impl P<'_> {
         for i in 0..self.a.cfg.servers.len() {
             let s = &self.a.cfg.servers[i];
             let on = i == self.a.cfg.selected;
-            let h = if on { 392.0 + s.accounts.len() as f32 * 44.0 } else { 60.0 };
+            // While connected the buttons are gone, and so is their room
+            let (tail, foot) = if locked { (28.0, 16.0) } else { (44.0, 56.0) };
+            let h = if on { 256.0 + s.accounts.len() as f32 * 44.0 + tail + foot } else { 60.0 };
             let h = self.m().num(K::Height, Some(Id::Server(i)), h, 280.0, ALL);
             let sel = self.on(Id::Server(i), on, r(x, y, w, h));
             self.g.fill(r(x, y, w, h), 8.0, white(0.42 + 0.3 * sel));
@@ -291,25 +294,44 @@ impl P<'_> {
             if on {
                 self.g.push(r(x, y, w, h));
                 let (ix, iw) = (x + 16.0, w - 32.0);
-                let mut iy = y + 64.0;
-                self.g.text("Accounts", r(ix, iy, iw, 20.0), 14.0, F::Reg, INK, Al::L);
-                iy += 24.0;
+                let mut iy = y + 60.0;
+                // The people of this server hang below it on a line from its own mark
+                let (cx, tx) = (x + 62.0, x + 84.0);
+                let tw = x + w - 16.0 - tx;
+                let last = iy + (s.accounts.len() - 1) as f32 * 44.0 + 22.0;
+                let twig = C(0x56646E, 0.38);
+                self.g.line((x + 26.0, y + 46.0), (x + 26.0, last), 1.5, twig);
                 for (n, a) in s.accounts.iter().enumerate() {
-                    let b = r(ix - 8.0, iy, iw + 16.0, 44.0);
-                    let sel = n == s.account;
+                    let b = r(x + 44.0, iy, w - 52.0, 44.0);
+                    let (sel, several) = (n == s.account, s.accounts.len() > 1);
                     if !locked { self.state(Id::Account(n), b, 8.0); self.hit(Id::Account(n), b, true); }
-                    self.radio(ix + 10.0, iy + 22.0, 8.0, self.on(Id::Account(n), sel, b));
-                    self.g.clip(r(ix + 30.0, iy, iw - 70.0, 44.0), || self.g.text(a.name(), r(ix + 30.0, iy, iw - 70.0, 44.0), 14.0, if sel { F::Med } else { F::Reg }, INK, Al::L));
-                    if !locked && s.accounts.len() > 1 {
-                        let d = r(ix + iw - 32.0, iy + 4.0, 36.0, 36.0);
+                    let k = self.on(Id::Account(n), sel && several, b);
+                    let mid = iy + 22.0;
+                    self.g.line((x + 26.0, mid), (x + 44.0, mid), 1.5, twig);
+                    self.g.circle(cx, mid, 12.0, 0.0, blend(C(PRI.0, 0.14), PRI, k));
+                    // A person, or a tick for the one in use
+                    self.g.circle(cx, mid - 3.2, 2.7, 1.5, C(DEEP.0, 1.0 - k));
+                    self.g.svg("M0 4.2a4.8 4.2 0 0 1 9.6 0", cx - 4.8, mid + 2.0, 1.0, 1.5, C(DEEP.0, 1.0 - k));
+                    self.g.svg("M0 4l3.2 3.2l6-6.6", cx - 4.6, mid - 3.8, 1.0, 1.9, C(0xFFFFFF, k));
+                    let tw = if several && !locked { tw - 36.0 } else { tw };
+                    self.g.clip(r(tx, iy, tw, 44.0), || self.g.text(a.name(), r(tx, iy, tw, 44.0), 14.0, if sel && several { F::Med } else { F::Reg }, INK, Al::L));
+                    if !locked && several {
+                        let d = r(x + w - 48.0, iy + 4.0, 36.0, 36.0);
                         self.state(Id::DropAccount(n), d, 8.0);
                         self.g.svg("M2 2l8 8M10 2l-8 8", d.x + 12.0, d.y + 12.0, 1.0, 1.6, INK2);
                         self.hit(Id::DropAccount(n), d, true);
                     }
                     iy += 44.0;
                 }
-                if !locked { let b = r(ix - 12.0, iy, 116.0, 40.0); self.button(Id::AddAccount, b, NONE, DEEP, "Add account", 14.0); }
-                iy += 56.0;
+                if locked { self.g.text("Disconnect to change server or account.", r(tx, iy, x + w - 8.0 - tx, 28.0), 13.0, F::Reg, MUTED, Al::L); }
+                else {
+                    let b = r(x + 44.0, iy, w - 52.0, 44.0);
+                    self.state(Id::AddAccount, b, 8.0);
+                    self.g.svg("M5 0v10M0 5h10", cx - 5.0, iy + 17.0, 1.0, 1.7, DEEP);
+                    self.g.text("Add account", r(tx, iy, tw, 44.0), 14.0, F::Med, DEEP, Al::L);
+                    self.hit(Id::AddAccount, b, true);
+                }
+                iy += tail + 16.0;
                 self.g.text("Sign-in path", r(ix, iy, iw, 20.0), 14.0, F::Reg, INK, Al::L);
                 iy += 26.0;
                 let seg = (iw - 4.0) / 3.0;
@@ -480,16 +502,32 @@ impl P<'_> {
             State::Checking => ("Asking GitHub.".into(), ""),
             State::Latest => ("This is the newest version.".into(), "Check now"),
             State::Available(r) => (format!("Version {} is available.{}", r.version, if live { " Updating ends your connection." } else { "" }), "Update"),
-            State::Downloading(v) => (format!("Downloading version {v}."), ""),
-            State::Approve => ("Approve the Windows prompt to finish.".into(), ""),
+            State::Downloading(v, _) => (format!("Downloading version {v}."), ""),
+            State::Approve => ("Windows asks for your permission.".into(), ""),
+            State::Installing => ("Installing. This takes a few seconds.".into(), ""),
+            State::Updated => (if self.a.was_on && !live { "Updated just now. The VPN is off: choose Connect to use it again." } else { "Updated just now." }.into(), "Check now"),
             State::Failed(e) => (e.clone(), "Try again"),
         };
         let bw = if button.is_empty() { 0.0 } else { self.g.width(button, 14.0, F::Med).ceil() + 32.0 };
         let tw = w - 32.0 - if bw > 0.0 { bw + 12.0 } else { 0.0 };
         let th = if text.is_empty() { 0.0 } else { self.g.para(&text, 0.0, 0.0, tw, 13.0, 20.0, F::Reg, None, Al::L) };
-        let card = r(x, 454.0, w, (th + 44.0).max(68.0));
+        // One bar for the whole update: the download is most of it, and the last part creeps on
+        let goal = match &self.a.update {
+            State::Downloading(_, k) => Some(0.02 + 0.68 * k),
+            State::Approve => Some(0.7),
+            State::Installing => Some(0.7 + 0.27 * (1.0 - (-self.m().secs(self.a.said) / 4.0).exp())),
+            _ => None,
+        };
+        let room = self.m().num(K::Height, Some(Id::Update), if goal.is_some() { 14.0 } else { 0.0 }, 240.0, ALL);
+        let card = r(x, 454.0, w, (th + 44.0).max(68.0) + room);
         self.g.fill(card, 8.0, white(CARD));
-        let y = card.y + (card.h - 20.0 - th) / 2.0;
+        let y = card.y + (card.h - room - 20.0 - th) / 2.0;
+        if let Some(goal) = goal {
+            let b = r(x + 16.0, card.y + card.h - 20.0, w - 32.0, 4.0);
+            let k = self.m().chase(K::Bar, Some(Id::Update), 0.0, goal, 0.16, 0.0, over(b, 2.0));
+            self.g.fill(b, 2.0, C(0x004F71, 0.22 * room / 14.0));
+            self.g.fill(r(b.x, b.y, (b.w * k).max(4.0), 4.0), 2.0, C(PRI.0, room / 14.0));
+        }
         self.g.text(&format!("VPN Connect {}", crate::update::version()), r(x + 16.0, y, tw, 20.0), 14.0, F::Med, INK, Al::L);
         if th > 0.0 { self.g.para(&text, x + 16.0, y + 20.0, tw, 13.0, 20.0, F::Reg, Some(if matches!(self.a.update, State::Failed(_)) { rgb(0x8C1010) } else { INK2 }), Al::L); }
         if bw > 0.0 {
