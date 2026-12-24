@@ -177,7 +177,8 @@ pub struct App {
     /// The files are being replaced, so nothing may connect. Then whether the VPN was on before.
     pub updating: bool,
     pub was_on: bool,
-    looked: bool,
+    /// When it last looked for an update by itself
+    looked: u64,
     tray_on: Option<bool>,
 }
 
@@ -784,13 +785,12 @@ impl App {
         }
     }
 
-    /// Every few hours: looks for an update if the last look was a day ago.
-    fn daily(&mut self) {
-        self.timer(T_UPDATE, 6 * 3600 * 1000);
+    /// Looks for an update, unless the last look was less than so many hours ago. The app can stay open for weeks.
+    fn look(&mut self, hours: u64) {
         let idle = matches!(self.update, update::State::Unknown | update::State::Latest | update::State::Updated | update::State::Failed(_));
-        // Also each time the app opens, or the notice would be gone until the next day
-        let first = !std::mem::replace(&mut self.looked, true);
-        if self.cfg.updates && idle && (first || now().saturating_sub(self.cfg.checked) > 86400) { update::check(false); }
+        if !self.cfg.updates || !idle || now().saturating_sub(self.looked) < hours * hour() { return; }
+        self.looked = now();
+        update::check(false);
     }
 
     /// The files are in place. The new version opens exactly where this one is and then closes it.
@@ -855,6 +855,8 @@ impl App {
         }
         if self.view == View::Connected { self.timer(T_TICK, 1000); self.tick(); }
         if self.view == View::Waiting { self.retry(); }
+        // The first look is a few seconds after the start
+        if self.looked > 0 { self.look(1); }
         self.recall();
         self.redraw();
     }
@@ -1173,6 +1175,11 @@ fn minute() -> u64 {
     if let Some(n) = std::env::var("VPN_CONNECT_MINUTE").ok().and_then(|v| v.parse().ok()) { return n; }
     60
 }
+fn hour() -> u64 {
+    #[cfg(feature = "demo")]
+    if let Some(n) = std::env::var("VPN_CONNECT_HOUR").ok().and_then(|v| v.parse().ok()) { return n; }
+    3600
+}
 pub fn amount(l: Limit, n: u32) -> String {
     match l { Limit::Attempts => format!("{n} attempts"), _ if n == 60 => "1 hour".into(), _ if n > 60 => format!("{} hours", n / 60), _ => format!("{n} minutes") }
 }
@@ -1379,7 +1386,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             WM_TIMER if w.0 == T_ANIM => { if with(|a| { let m = a.moving(); if m { a.step(); } m }) == Some(true) { let _ = UpdateWindow(h); } zero }
             WM_SETTINGCHANGE => { with(|a| a.taste()); DefWindowProcW(h, m, w, l) }
             WM_TIMER => {
-                with(|a| match w.0 { T_REVEAL => a.reveal(), T_TICK => a.tick(), T_QUIT => a.end(), T_UPDATE => a.daily(), T_RETRY => a.retry(), T_WARN => a.warn(), T_QUIET => a.awake(), T_COUNT => a.count(), T_NET => a.settled(), _ => {} });
+                with(|a| match w.0 { T_REVEAL => a.reveal(), T_TICK => a.tick(), T_QUIT => a.end(), T_UPDATE => { a.timer(T_UPDATE, (hour() * 1000) as u32); a.look(3) }, T_RETRY => a.retry(), T_WARN => a.warn(), T_QUIET => a.awake(), T_COUNT => a.count(), T_NET => a.settled(), _ => {} });
                 zero
             }
             WM_MSG => {
@@ -1474,7 +1481,7 @@ fn main() -> Result<()> {
             h, child, menu, gfx: None, page: Page::Connect, view: View::Disconnected, hover: None, down: None, focus: None, keys: false, scroll: 0.0, max_scroll: 0.0,
             paste: Edit { secret: true, ..Default::default() }, pin: Edit::default(), draft: Edit::default(), draft_bad: false, adding: false, external: false, page_host: String::new(),
             base_w: MIN.0, open: false, before: RECT::default(), anim: None, hits: vec![], status: Status::default(), speed: VecDeque::new(), motion: Motion::new(), born: Instant::now(), turned: Instant::now(), headed: Instant::now(), said: Instant::now(), moved: Instant::now(), drawn: Page::Connect, live: R::default(), sample: Default::default(), last: None, latency: None, ticks: 0,
-            log: VecDeque::new(), chart_x: None, gen: 0, stage: Stage::Gateway, gateway: String::new(), start: None, browser: None, loaded: false, link: None, quitting: false, want: false, auto: false, tries: 0, began: None, drops: vec![], hush: 0, session: None, past: None, history: false, sure: false, outage: false, lost: false, told: false, online: true, base: None, place: None, cut: false, renewing: false, why: String::new(), next: None, pause: None, update: update::State::Unknown, updating: false, was_on: false, looked: false, tray_on: None, cfg,
+            log: VecDeque::new(), chart_x: None, gen: 0, stage: Stage::Gateway, gateway: String::new(), start: None, browser: None, loaded: false, link: None, quitting: false, want: false, auto: false, tries: 0, began: None, drops: vec![], hush: 0, session: None, past: None, history: false, sure: false, outage: false, lost: false, told: false, online: true, base: None, place: None, cut: false, renewing: false, why: String::new(), next: None, pause: None, update: update::State::Unknown, updating: false, was_on: false, looked: 0, tray_on: None, cfg,
         };
         let pin = app.cfg.server().pin.clone();
         app.pin.set(&pin);

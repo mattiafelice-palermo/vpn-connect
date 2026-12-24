@@ -604,7 +604,7 @@ impl P<'_> {
         self.g.fill(r(x, top, w, 330.0 + more), 8.0, white(CARD));
         let snooze = self.a.snoozed().map_or("Snooze notifications for 1 hour".into(), |t| format!("Notifications snoozed until {}", history::clock(t)));
         let mut y = top + 4.0;
-        for (i, (name, on)) in [("Stay signed in to Microsoft", c.keep), ("Start with Windows", c.boot), ("Connect when the app opens", c.auto), ("Reconnect automatically", c.retry), ("Look for updates daily", c.updates), ("Silent mode (problems only)", c.silent), (&snooze, self.a.snoozed().is_some())].into_iter().enumerate() {
+        for (i, (name, on)) in [("Stay signed in to Microsoft", c.keep), ("Start with Windows", c.boot), ("Connect when the app opens", c.auto), ("Reconnect automatically", c.retry), ("Look for updates", c.updates), ("Silent mode (problems only)", c.silent), (&snooze, self.a.snoozed().is_some())].into_iter().enumerate() {
             let id = Id::Toggle(i as u8);
             self.g.text(name, r(x + 16.0, y, w - 90.0, 46.0), 14.0, F::Reg, INK, Al::L);
             let t = r(x + w - 64.0, y + 9.0, 48.0, 28.0);
