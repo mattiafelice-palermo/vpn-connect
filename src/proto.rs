@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub enum Request {
     Connect { host: String, user: String, secret: String, kind: Secret, pin: Option<String> },
     Disconnect,
+    /// The network under the connection is gone: end it without waiting long for a goodbye.
+    Drop,
 }
 
 /// Which one-time value openconnect receives on stdin.

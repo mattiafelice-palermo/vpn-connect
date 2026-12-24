@@ -35,11 +35,12 @@ tray icon and choose **Quit**; that also disconnects.
 ## Staying connected
 
 - **Reconnect automatically** (on by default): after a lost network, a change of Wi-Fi or a long sleep, the app signs in
-  again with your saved sign-in and restores the connection. It waits while there is no network. **Try again now** skips the
-  countdown. **Cancel**, **Disconnect** and **Quit** stop it.
+  again with your saved sign-in and restores the connection. After a change of Wi-Fi it does so as soon as the new network
+  is ready. It waits while there is no network. The page counts down to the next attempt, and **Reconnect** makes it try
+  at once. **Cancel**, **Disconnect** and **Quit** stop it.
 - Under that switch you choose for how long it tries: **Always**, **For a time** (5 minutes to 8 hours) or **A few times**
   (3 to 100 attempts). Then it stops and says so. Without a network neither runs out, and a new network, waking the PC or
-  **Try again now** starts afresh.
+  **Reconnect** starts afresh.
 - **Connect when the app opens**: together with **Start with Windows**, the VPN comes up after you sign in to the PC.
 - If Microsoft wants you to sign in again, a notification says so. No window opens by itself.
 
@@ -47,12 +48,13 @@ tray icon and choose **Quit**; that also disconnects.
 
 Windows notifications tell you when the VPN connects, disconnects, is lost or needs you. None appear while the app is
 in front. **Silent mode** in Settings keeps only the problems: a new sign-in, a failure, or a connection that has been
-down for 30 seconds. Windows' own Do Not Disturb can still hold them
-back, so the tray icon also carries a red mark while the VPN is down and should not be.
+down for 30 seconds. While Windows' own Do Not Disturb is on, they do not pop up: they wait in the notification list,
+which opens with a click on the clock. The tray icon also carries a red mark while the VPN is down and should not be.
 
-**Snooze notifications** holds them back for a while: in the tray menu, in Settings, or on the page while the app
-reconnects. If the connection drops three times within half an hour, the app says so once and then keeps quiet about it
-for half an hour by itself. If the VPN is still down after that, it tells you. A failure that needs you is always shown.
+**Snooze notifications** holds them back for a while: on the notification itself, in the tray menu, in Settings, or on
+the page while the app reconnects. If the connection drops three times within half an hour, the app says so once and then
+keeps quiet about it for half an hour by itself. If the VPN is still down after that, it tells you. A failure that needs
+you is always shown.
 
 ## History
 

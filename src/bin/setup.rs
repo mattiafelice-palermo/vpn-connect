@@ -237,6 +237,7 @@ fn uninstall(dir: &Path) -> Res {
         let _ = fs::remove_file(shortcut());
         let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(wide(UNINSTALL).as_ptr()));
         let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Run"), w!("VPN Connect"));
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, w!(r"Software\Classes\AppUserModelId\VPNConnect"));
     }
     // Only files this installer put there, then folders that are empty
     let _ = fs::remove_file(dir.join(r"openconnect\run\vpnc.log"));

@@ -24,6 +24,13 @@ fn main() {
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("vpnc.log")).unwrap();
         let _ = writeln!(f, "Connection restored");
     }
+    // Lost the server and never gets through again by itself. "deaf" does not even react to Ctrl+C.
+    let deaf = args.iter().any(|a| a == "--user=deaf");
+    if deaf || args.iter().any(|a| a == "--user=stuck" || a == "--user=unlucky") {
+        sleep(Duration::from_millis(if args.iter().any(|a| a == "--user=unlucky") { 300 } else { 5000 }));
+        for l in ["GPST Dead Peer Detection detected dead peer!", "Failed to reconnect to host vpn.example.com: timed out", "sleep 10s, remaining timeout 60s"] { eprintln!("{l}"); }
+    }
+    while deaf { sleep(Duration::from_secs(1)); }
     let t = std::time::Instant::now(); while !STOP.load(SeqCst) { sleep(Duration::from_millis(20)); if args.iter().any(|a| a == "--user=dropped") && t.elapsed().as_millis() > 3000 { eprintln!("Session terminated by server"); std::process::exit(1); } }
     if args.iter().any(|a| a == "--user=slow") { sleep(Duration::from_secs(5)); }
     say("Logout successful."); say("User cancelled (SIGINT/SIGTERM); exiting.");

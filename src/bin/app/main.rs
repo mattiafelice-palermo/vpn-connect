@@ -11,6 +11,7 @@ mod link;
 mod motion;
 mod net;
 mod stats;
+mod toast;
 mod ui;
 mod update;
 
@@ -46,6 +47,7 @@ const T_RETRY: usize = 6;
 const T_WARN: usize = 7;
 const T_QUIET: usize = 8;
 const T_COUNT: usize = 9;
+const T_NET: usize = 10;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum View { Disconnected, Checking, Signin, Connecting(u8), Connected, Waiting, Disconnecting, Failed(&'static str, String) }
@@ -71,6 +73,9 @@ pub enum Msg {
     Approve,
     Installing,
     Updated(std::result::Result<bool, String>),
+    /// A notification or its button
+    Clicked(String),
+    Balloon(String, String, bool),
 }
 
 static WND: AtomicIsize = AtomicIsize::new(0);
@@ -158,8 +163,16 @@ pub struct App {
     lost: bool,
     told: bool,
     online: bool,
+    /// The network the connection runs over, and the one in use now
+    base: Option<net::Way>,
+    place: Option<net::Way>,
+    /// The network was gone for a moment. Then: the old connection is being closed to make a new one.
+    cut: bool,
+    renewing: bool,
     pub why: String,
     pub next: Option<Instant>,
+    /// openconnect rests until then
+    pause: Option<Instant>,
     pub update: update::State,
     /// The files are being replaced, so nothing may connect. Then whether the VPN was on before.
     pub updating: bool,
@@ -203,17 +216,24 @@ impl App {
     pub fn split(&self) -> bool { self.open || self.anim.is_some() }
     pub fn waiting(&self) -> String {
         if !self.online { return "Waiting for a network connection.".into(); }
-        match self.next.map(|t| t.saturating_duration_since(Instant::now()).as_secs()) {
-            Some(s) if s > 1 => {
+        match self.next {
+            Some(_) => {
                 let left = match (self.cfg.limit, self.began) {
                     (Limit::Attempts, _) => format!(" This is attempt {} of {}.", self.tries.max(1), self.cfg.attempts),
                     (Limit::Minutes, Some(t)) => format!(" The app stops trying at {}.", history::clock((now() + self.cfg.minutes as u64 * minute()).saturating_sub(t.elapsed().as_secs()))),
                     _ => String::new(),
                 };
-                format!("{} Trying again in {s} seconds.{left}", self.why)
+                format!("{}{left}", self.why)
             }
             _ => self.why.clone(),
         }
+    }
+    /// The line about the next attempt, whether the app makes it or openconnect.
+    pub fn countdown(&self) -> Option<String> {
+        if self.view != View::Waiting || !self.online { return None; }
+        if self.renewing { return Some("Connecting again".into()); }
+        let s = self.next.or(self.pause).map_or(0, |t| t.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000));
+        Some(if s > 0 { format!("Next attempt in {}:{:02}", s / 60, s % 60) } else { "Trying now".into() })
     }
     pub fn uptime(&self) -> String {
         let s = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()).saturating_sub(self.status.since);
@@ -239,7 +259,7 @@ impl App {
         self.said = Instant::now();
         if std::mem::discriminant(&old) != std::mem::discriminant(&self.view) && !matches!((&old, &self.view), (View::Signin, View::Checking) | (View::Checking, View::Signin)) { self.headed = self.said; }
         self.stop(T_REVEAL);
-        if self.view != View::Waiting { self.stop(T_RETRY); self.next = None; }
+        if self.view != View::Waiting { self.stop(T_RETRY); (self.next, self.pause) = (None, None); }
         if self.view == View::Connected {
             self.want = self.cfg.retry;
             self.auto = false;
@@ -260,6 +280,8 @@ impl App {
 
     // ---- notifications ----
     fn tell(&mut self, old: View) {
+        // What the last one said is over
+        if !matches!(self.view, View::Checking | View::Connecting(_) | View::Waiting | View::Disconnecting) { toast::clear("state"); }
         match self.view.clone() {
             // Whoever heard of the problem also hears that it is over
             View::Connected => { let t = self.told; let _ = self.toast(if self.lost { "Connected again" } else { "Connected" }, &self.status.host.clone(), t); }
@@ -269,8 +291,8 @@ impl App {
             View::Waiting if !self.outage => {
                 self.outage = true;
                 self.lost = old == View::Connected;
-                // At startup the network often needs a moment, and Silent mode leaves out what mends itself
-                if self.lost && !self.cfg.silent { self.warn(); } else { self.timer(T_WARN, 30000); }
+                // At startup the network often needs a moment, a change of Wi-Fi takes seconds, and Silent mode leaves out what mends itself
+                if self.lost && !self.cfg.silent && !self.renewing { self.warn(); } else { self.timer(T_WARN, 30000); }
                 return;
             }
             _ => return,
@@ -305,9 +327,15 @@ impl App {
         self.note(format!("TOAST {title} | {text}"));
         #[cfg(feature = "demo")]
         if std::env::var_os("VPN_CONNECT_TOAST").is_none() { return true; }
-        let taken = self.balloon(title, text, problem && !matches!(self.view, View::Connected));
-        if !taken { self.note("Windows did not take the notification"); }
-        taken
+        let sound = problem && !matches!(self.view, View::Connected);
+        if title == "Update available" { toast::show("update", title, text, false, Some(("Update", "update"))); return true; }
+        toast::show("state", title, text, sound, match self.view {
+            View::Failed("Sign-in needed", _) => Some(("Sign in", "connect")),
+            View::Failed(..) => Some(("Try again", "connect")),
+            View::Waiting => Some(("Snooze for 1 hour", "snooze")),
+            _ => None,
+        });
+        true
     }
     /// Until when notifications are held back, by the person or by the app itself.
     pub fn quiet(&self) -> u64 { self.cfg.snooze.max(self.hush) }
@@ -417,7 +445,10 @@ impl App {
         self.retry();
     }
     fn retry(&mut self) {
-        let Some(t) = self.next.filter(|_| self.view == View::Waiting) else { return self.stop(T_RETRY) };
+        let Some(t) = self.next.filter(|_| self.view == View::Waiting) else {
+            if self.pause.is_some_and(|t| t > Instant::now()) && self.view == View::Waiting && self.visible() { self.timer(T_RETRY, 1000); } else { self.stop(T_RETRY); }
+            return self.redraw();
+        };
         let left = t.saturating_duration_since(Instant::now());
         if left.is_zero() {
             self.auto = true;
@@ -439,23 +470,58 @@ impl App {
     }
     /// The person does not want to wait for the countdown.
     fn hurry(&mut self) {
-        if self.view != View::Waiting || self.next.is_none() { return; }
+        if !self.waits() { return; }
+        if self.link.is_some() { return self.renew("The network was interrupted."); }
         self.fresh();
         self.next = Some(Instant::now());
         self.retry();
     }
+    /// Whether there is something to hurry: the countdown, or openconnect's own attempts.
+    pub fn waits(&self) -> bool { self.view == View::Waiting && !self.renewing && (self.next.is_some() || self.link.is_some()) }
     fn network(&mut self) {
         let was = std::mem::replace(&mut self.online, net::online());
         if was != self.online { self.note(if self.online { "Network is back" } else { "No network" }); }
-        if self.view != View::Waiting || self.link.is_some() { return; }
-        // A new network needs a moment before names resolve
-        if self.online && !was { self.fresh(); self.wait(2); }
+        let ways = net::ways();
+        let new = ways.first().is_some_and(|w| self.place.is_none_or(|p| !p.same(w)));
+        if new { self.place = ways.first().copied(); }
+        if self.link.is_some() {
+            self.cut |= !self.stands(&ways);
+            // Several of these come at once, and a new network needs a moment before names resolve
+            if self.cut { self.timer(T_NET, 1500); }
+            return;
+        }
+        if self.view != View::Waiting { return; }
+        if self.online && (!was || new) { self.fresh(); self.wait(2); }
+        self.redraw();
+    }
+    /// Whether the network the connection was made over is still there. Another one next to it does no harm.
+    fn stands(&self, ways: &[net::Way]) -> bool { self.base.is_none_or(|b| ways.iter().any(|w| w.same(&b))) }
+    /// The network has settled after a change. openconnect would only notice later, then pause up to half a minute between attempts.
+    fn settled(&mut self) {
+        self.stop(T_NET);
+        if self.link.is_none() || self.renewing || !self.cfg.retry || !matches!(self.view, View::Connecting(_) | View::Connected | View::Waiting) { return; }
+        let ways = net::ways();
+        if ways.is_empty() { return self.timer(T_NET, 2000); }
+        self.cut = false;
+        if !self.stands(&ways) { self.renew("The network changed."); }
+        // The same network is back. A connection that got through this stays as it is.
+        else if self.view == View::Waiting { self.renew("The network was interrupted."); }
+    }
+    /// Closes a connection that lost its network and makes a new one.
+    fn renew(&mut self, why: &str) {
+        self.note(format!("{why} Connecting again"));
+        self.leave(why, true);
+        self.renewing = true;
+        self.why = why.into();
+        self.go(View::Waiting);
+        if let Some(p) = &self.link { let _ = p.send(&Request::Drop); }
         self.redraw();
     }
     fn wake(&mut self) {
         self.note("PC woke up");
         self.online = net::online();
         if self.view == View::Waiting && self.link.is_none() { self.fresh(); self.wait(3); }
+        else if self.link.is_some() { self.cut = true; self.timer(T_NET, 3000); }
     }
 
     // ---- connecting ----
@@ -551,6 +617,8 @@ impl App {
     }
     fn tunnel(&mut self, host: String, user: String, secret: String, kind: Secret) {
         self.status = Status { host: host.clone(), user: user.clone(), ..Default::default() };
+        self.base = net::ways().first().copied();
+        (self.place, self.cut) = (self.base, false);
         self.go(View::Connecting(0));
         let pin = self.pin_for(&host);
         link::start(Request::Connect { host, user, secret, kind, pin });
@@ -560,6 +628,7 @@ impl App {
         self.leave(if self.updating { "Interrupted by an update." } else if self.quitting { "The app was closed." } else { "You disconnected." }, false);
         self.want = false;
         self.auto = false;
+        self.renewing = false;
         match self.view {
             View::Waiting if self.link.is_none() => { self.note("Stopped trying"); self.go(View::Disconnected); }
             View::Checking | View::Signin => { self.gen += 1; self.note("Cancelled"); self.close_browser(); self.go(View::Disconnected); }
@@ -568,9 +637,27 @@ impl App {
         }
     }
     fn service(&mut self, e: Event) {
-        let s = match e { Event::Log { line } => return self.note(line), Event::Status(s) => s };
+        let s = match e { Event::Log { line } => {
+                // "sleep 10s, remaining timeout 60s"
+                if let Some(n) = line.strip_prefix("sleep ").and_then(|r| r.split('s').next()).and_then(|n| n.parse::<u64>().ok()).filter(|n| *n < 600) {
+                    self.pause = Some(Instant::now() + Duration::from_secs(n));
+                    self.retry();
+                }
+                return self.note(line);
+            }
+            Event::Status(s) => s,
+        };
         let stopping = self.view == View::Disconnecting;
         self.status = s.clone();
+        if self.renewing {
+            // Whatever the old connection still says no longer matters, only that it is gone
+            if s.phase != Phase::Idle { return; }
+            self.renewing = false;
+            self.link = None;
+            self.fresh();
+            self.auto = true;
+            return self.begin();
+        }
         match s.phase {
             // Cancel was pressed before the service had started: repeat it now
             Phase::Connecting | Phase::Connected if stopping => self.send_stop(),
@@ -667,12 +754,24 @@ impl App {
             Msg::LinkUp(p) => { self.link = Some(p); }
             Msg::LinkDown(e) => {
                 let had = self.link.take().is_some();
+                self.renewing = false;
                 if matches!(self.view, View::Connecting(_) | View::Connected | View::Disconnecting) || had && self.view == View::Waiting {
                     match e { Some(e) => self.fail("Could not connect", e), None => self.fail("Connection lost", "The background service stopped.") }
                     if self.quitting { self.end(); }
                 }
             }
             Msg::Service(e) => self.service(e),
+            Msg::Balloon(t, d, warn) => { self.balloon(&t, &d, warn); }
+            Msg::Clicked(what) => {
+                self.note(format!("Notification clicked: {what}"));
+                match what.as_str() {
+                    // The window opens by itself if Microsoft asks for something
+                    "connect" => self.connect(),
+                    "snooze" => if self.snoozed().is_none() { let t = now() + 60 * minute(); self.snooze(t) },
+                    "update" => { self.show(); self.click(Id::News) }
+                    _ => { self.show(); if matches!(self.view, View::Failed("Sign-in needed", _)) { self.connect(); } }
+                }
+            }
             Msg::Latency(l) => { self.latency = Some(l); self.redraw(); }
             Msg::Network => self.network(),
             Msg::Forgotten(id, ok) => {
@@ -773,7 +872,7 @@ impl App {
         self.last = None;
         if self.browser.is_none() { unsafe { let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); } }
     }
-    fn end(&mut self) { self.leave("The app was closed.", false); config::release_links(); self.tray(false); unsafe { let _ = DestroyWindow(self.h); } }
+    fn end(&mut self) { toast::clear("state"); toast::clear("update"); self.leave("The app was closed.", false); config::release_links(); self.tray(false); unsafe { let _ = DestroyWindow(self.h); } }
     fn quit(&mut self) {
         self.quitting = true;
         match self.view {
@@ -1105,11 +1204,11 @@ fn serve_once(page: String) -> Option<String> {
 fn xy(l: LPARAM) -> (i32, i32) { (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32) }
 
 fn tray_menu() {
-    let Some((v, owner, waits, quiet)) = with(|a| (a.view.clone(), a.menu, a.view == View::Waiting && a.next.is_some(), a.snoozed())) else { return };
+    let Some((v, owner, waits, quiet)) = with(|a| (a.view.clone(), a.menu, a.waits(), a.snoozed())) else { return };
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(m, MF_STRING, 1, w!("Open"));
-        if waits { let _ = AppendMenuW(m, MF_STRING, 5, w!("Try again now")); }
+        if waits { let _ = AppendMenuW(m, MF_STRING, 5, w!("Reconnect now")); }
         let (id, t) = match v { View::Disconnected | View::Failed(..) => (2, w!("Connect")), View::Disconnecting => (0, w!("Disconnecting")), View::Connected => (3, w!("Disconnect")), _ => (3, w!("Cancel")) };
         let _ = AppendMenuW(m, if id == 0 { MF_STRING | MF_GRAYED } else { MF_STRING }, id, t);
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
@@ -1280,7 +1379,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             WM_TIMER if w.0 == T_ANIM => { if with(|a| { let m = a.moving(); if m { a.step(); } m }) == Some(true) { let _ = UpdateWindow(h); } zero }
             WM_SETTINGCHANGE => { with(|a| a.taste()); DefWindowProcW(h, m, w, l) }
             WM_TIMER => {
-                with(|a| match w.0 { T_REVEAL => a.reveal(), T_TICK => a.tick(), T_QUIT => a.end(), T_UPDATE => a.daily(), T_RETRY => a.retry(), T_WARN => a.warn(), T_QUIET => a.awake(), T_COUNT => a.count(), _ => {} });
+                with(|a| match w.0 { T_REVEAL => a.reveal(), T_TICK => a.tick(), T_QUIT => a.end(), T_UPDATE => a.daily(), T_RETRY => a.retry(), T_WARN => a.warn(), T_QUIET => a.awake(), T_COUNT => a.count(), T_NET => a.settled(), _ => {} });
                 zero
             }
             WM_MSG => {
@@ -1291,6 +1390,10 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 with(|a| a.message(msg));
                 zero
             }
+            #[cfg(feature = "demo")]
+            m if m == WM_APP + 9 => { with(|a| a.message(Msg::Clicked(["open", "connect", "snooze", "update"][w.0.min(3)].into()))); zero }
+            #[cfg(feature = "demo")]
+            m if m == WM_APP + 10 => { post(Msg::Network); zero }
             WM_TRAY => {
                 match l.0 as u32 {
                     WM_LBUTTONUP | WM_LBUTTONDBLCLK => { with(|a| a.show()); }
@@ -1371,13 +1474,14 @@ fn main() -> Result<()> {
             h, child, menu, gfx: None, page: Page::Connect, view: View::Disconnected, hover: None, down: None, focus: None, keys: false, scroll: 0.0, max_scroll: 0.0,
             paste: Edit { secret: true, ..Default::default() }, pin: Edit::default(), draft: Edit::default(), draft_bad: false, adding: false, external: false, page_host: String::new(),
             base_w: MIN.0, open: false, before: RECT::default(), anim: None, hits: vec![], status: Status::default(), speed: VecDeque::new(), motion: Motion::new(), born: Instant::now(), turned: Instant::now(), headed: Instant::now(), said: Instant::now(), moved: Instant::now(), drawn: Page::Connect, live: R::default(), sample: Default::default(), last: None, latency: None, ticks: 0,
-            log: VecDeque::new(), chart_x: None, gen: 0, stage: Stage::Gateway, gateway: String::new(), start: None, browser: None, loaded: false, link: None, quitting: false, want: false, auto: false, tries: 0, began: None, drops: vec![], hush: 0, session: None, past: None, history: false, sure: false, outage: false, lost: false, told: false, online: true, why: String::new(), next: None, update: update::State::Unknown, updating: false, was_on: false, looked: false, tray_on: None, cfg,
+            log: VecDeque::new(), chart_x: None, gen: 0, stage: Stage::Gateway, gateway: String::new(), start: None, browser: None, loaded: false, link: None, quitting: false, want: false, auto: false, tries: 0, began: None, drops: vec![], hush: 0, session: None, past: None, history: false, sure: false, outage: false, lost: false, told: false, online: true, base: None, place: None, cut: false, renewing: false, why: String::new(), next: None, pause: None, update: update::State::Unknown, updating: false, was_on: false, looked: false, tray_on: None, cfg,
         };
         let pin = app.cfg.server().pin.clone();
         app.pin.set(&pin);
         app.tray(true);
         update::tidy();
         history::tidy();
+        toast::register();
         app.arm();
         app.timer(T_UPDATE, 8000);
         app.online = net::watch();
@@ -1465,6 +1569,7 @@ fn demo(a: &mut App) {
         "news-busy" => { a.page = Page::Stats; a.update = update::State::Downloading("0.4.0".into(), 0.43); }
         "servers-on" => { a.page = Page::Servers; a.view = View::Connected; a.cfg.servers[0].accounts[0].user = "firstname.lastname@example.com".into(); }
         "waiting" => { a.view = View::Waiting; a.why = "The server could not be reached.".into(); a.next = Some(Instant::now() + Duration::from_secs(20)); }
+        "interrupted" => { a.view = View::Waiting; a.outage = true; a.why = "The network was interrupted.".into(); a.pause = Some(Instant::now() + Duration::from_secs(20)); a.retry(); }
         "offline" => { a.view = View::Waiting; a.online = false; a.next = Some(Instant::now() + Duration::from_secs(20)); }
         "snoozed" => { a.view = View::Waiting; a.outage = true; a.why = "The server ended the session.".into(); a.next = Some(Instant::now() + Duration::from_secs(20)); a.cfg.limit = Limit::Attempts; a.tries = 4; a.hush = now() + 1800; }
         "limited" => { a.view = View::Waiting; a.outage = true; a.why = "The server could not be reached.".into(); a.next = Some(Instant::now() + Duration::from_secs(20)); a.cfg.limit = Limit::Minutes; a.began = Some(Instant::now()); }

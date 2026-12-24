@@ -79,7 +79,7 @@ impl Config {
     }
 }
 
-fn set(key: &str, name: &str, value: &str) -> bool {
+pub fn set(key: &str, name: &str, value: &str) -> bool {
     unsafe {
         let mut k = HKEY::default();
         if RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(wide(key).as_ptr()), None, None, REG_OPTION_NON_VOLATILE, KEY_WRITE, None, &mut k, None).is_err() { return false; }

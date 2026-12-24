@@ -131,7 +131,7 @@ fn confirm() {
                 script_log();
                 log("Windows did not take the VPN address, closing the connection");
                 if let Some(t) = s().tunnel.lock().unwrap().as_mut() { t.reason = Some("Windows did not accept the VPN's address. The log has the details.".into()); }
-                return disconnect();
+                return disconnect(20);
             }
         }
     });
@@ -214,7 +214,7 @@ fn tidy_cipher(c: &str) -> String {
 unsafe extern "system" fn swallow(_: u32) -> BOOL { true.into() }
 
 /// Ctrl+C, so openconnect logs out and vpnc-script restores routes and DNS. Kill only if that hangs.
-fn disconnect() {
+fn disconnect(secs: u64) {
     let pid = { let mut g = s().tunnel.lock().unwrap(); let Some(t) = g.as_mut() else { return }; if t.user_stop { return; } t.user_stop = true; t.pid };
     update(|t| t.phase = Phase::Disconnecting);
     log("Stop sent to openconnect, restoring routes and DNS");
@@ -226,11 +226,11 @@ fn disconnect() {
         if !ok { log("Could not signal openconnect"); }
     }
     let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_secs(20) {
+    while t0.elapsed() < Duration::from_secs(secs) {
         if s().tunnel.lock().unwrap().as_ref().is_none_or(|t| t.pid != pid) { return; }
         thread::sleep(Duration::from_millis(50));
     }
-    log("openconnect did not stop in time and was ended; routes may need a network reset");
+    log("openconnect did not stop in time and was ended");
     unsafe { if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) { let _ = TerminateProcess(h, 1); let _ = CloseHandle(h); } }
 }
 
@@ -250,7 +250,8 @@ fn serve(name: &str) -> Result<()> {
                 if let Err(e) = validate(&r) { update(|t| t.failure = Some(Failure::Other(e.into()))); return true; }
                 match r {
                     Request::Connect { host, user, secret, kind, pin } => connect(host, user, secret, kind, pin),
-                    Request::Disconnect => { thread::spawn(disconnect); }
+                    Request::Disconnect => { thread::spawn(|| disconnect(20)); }
+                    Request::Drop => { thread::spawn(|| disconnect(5)); }
                 }
                 true
             });
@@ -268,7 +269,7 @@ fn idle_watch(on_idle: impl Fn()) {
         if s().stopping.load(SeqCst) { return; }
         if !s().clients.lock().unwrap().is_empty() { continue; }
         let quiet = s().last_client.lock().unwrap().elapsed();
-        if s().tunnel.lock().unwrap().is_some() { if quiet > Duration::from_secs(10) { disconnect(); } }
+        if s().tunnel.lock().unwrap().is_some() { if quiet > Duration::from_secs(10) { disconnect(20); } }
         else if quiet > Duration::from_secs(60) { return on_idle(); }
     }
 }
@@ -285,7 +286,7 @@ fn report(state: SERVICE_STATUS_CURRENT_STATE) {
 fn stop() {
     if s().stopping.swap(true, SeqCst) { return; }
     report(SERVICE_STOP_PENDING);
-    disconnect();
+    disconnect(20);
     report(SERVICE_STOPPED);
 }
 unsafe extern "system" fn control(c: u32, _: u32, _: *mut core::ffi::c_void, _: *mut core::ffi::c_void) -> u32 {

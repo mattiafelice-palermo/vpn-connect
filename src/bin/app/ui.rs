@@ -227,6 +227,8 @@ impl P<'_> {
         if *v == View::Connected { parts.push(134.0); }
         // Only once there is something to snooze
         let hush = *v == View::Waiting && self.a.outage;
+        let count = self.a.countdown();
+        if count.is_some() { parts.push(28.0); }
         if hush { parts.push(44.0); }
         let rest: f32 = parts.iter().sum::<f32>() + 12.0 * parts.len().saturating_sub(1) as f32;
         let gap = if rest > 0.0 && lh > 0.0 { 20.0 } else { 0.0 };
@@ -271,6 +273,7 @@ impl P<'_> {
                 self.g.text(&t, r(x + 120.0, ry, w - 136.0, 20.0), 14.0, F::Med, INK, Al::Ri);
             }
         }
+        if let Some(t) = &count { self.g.text(t, r(x, y, w, 28.0), 20.0, F::Med, DEEP, Al::Ce); y += 40.0; }
         if hush {
             let t = self.a.snoozed().map_or("Snooze notifications for 1 hour".into(), |t| format!("Snoozed until {}. Turn on", history::clock(t)));
             let bw = self.g.width(&t, 14.0, F::Med) + 24.0;
@@ -280,14 +283,13 @@ impl P<'_> {
         self.g.enter(shown, (1.0 - shown) * 14.0);
         let mut b = r(x, self.h - 76.0, w, 48.0);
         let foot = over(b, 6.0);
-        // Only while the countdown runs: openconnect's own attempts cannot be hurried
-        let two = *v == View::Waiting && self.a.next.is_some();
+        let two = self.a.waits();
         let k = self.m().num(K::Split, None, if two { 1.0 } else { 0.0 }, 260.0, foot);
         let half = (w - 12.0) / 2.0;
         b.w = w - (half + 12.0) * k;
         if two {
             self.g.enter(shown * k, (1.0 - shown) * 14.0);
-            self.button(Id::Now, r(x + b.w + 12.0, b.y, half, b.h), PRI, rgb(0xFFFFFF), "Try again now", 16.0);
+            self.button(Id::Now, r(x + b.w + 12.0, b.y, half, b.h), PRI, rgb(0xFFFFFF), "Reconnect", 16.0);
             self.g.enter(shown, (1.0 - shown) * 14.0);
         }
         let bg = self.m().color(K::Fill, None, if solid { PRI } else { white(0.7) }, 260.0, foot);
