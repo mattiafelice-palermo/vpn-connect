@@ -30,6 +30,27 @@ cannot be replaced, setup puts the old version back and offers to try again.
 Closing or minimising the window leaves the app, and any connection, running in the tray. To quit, right-click the
 tray icon and choose **Quit**; that also disconnects.
 
+## Staying connected
+
+- **Reconnect automatically** (on by default): after a lost network, a change of Wi-Fi or a long sleep, the app signs in
+  again with your saved sign-in and restores the connection. It waits while there is no network. **Try again now** skips the
+  countdown. **Cancel**,
+  **Disconnect** and **Quit** stop it.
+- **Connect when the app opens**: together with **Start with Windows**, the VPN comes up after you sign in to the PC.
+- If Microsoft wants you to sign in again, a notification says so. No window opens by itself.
+
+## Notifications
+
+Windows notifications tell you when the VPN connects, disconnects, is lost or needs you. None appear while the app is
+in front. **Silent mode** in Settings keeps only the problems: a new sign-in, a failure, or a connection that has been
+down for 30 seconds. Windows' own Do Not Disturb can still hold them
+back, so the tray icon also carries a red mark while the VPN is down and should not be.
+
+## Several accounts
+
+Under **Servers**, **Add account** gives a server another Microsoft account, for example one for administration. Each has
+its own saved sign-in, kept apart from the others. You use one at a time. The first account is shared by all servers.
+
 ## Check that it works
 
 1. The page says **Connected** with an address, and **Stats** shows the DNS server and routes.
@@ -46,7 +67,7 @@ If something fails, **Log** shows every step. Sign-in cookies and links are neve
 | `vpn-connect.exe` | you | window, tray icon, sign-in page (only while signing in) |
 | `vpn-connect-service.exe` | Windows (LocalSystem) | starts and stops openconnect, because a tunnel needs administrator rights |
 | `openconnect\openconnect.exe` | started by the service | the VPN connection |
-| `openconnect\route-guard.js` | started by openconnect | refuses anything but plain addresses from the server, then runs the official routes and DNS script |
+| `openconnect\route-guard.js` | started by openconnect | refuses anything but plain addresses from the server, renews the route to the server after a network change, then runs the official routes and DNS script |
 
 The one-time cookie goes from the app to the service over a local pipe and to openconnect on its standard input,
 never on a command line or to disk. Quitting the app, or a crash, ends the tunnel within about 10 seconds.

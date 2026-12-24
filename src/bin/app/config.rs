@@ -3,33 +3,49 @@ use std::path::PathBuf;
 use vpn_core::wide;
 use windows::{core::*, Win32::System::Registry::*};
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Default, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
 #[serde(rename_all = "kebab-case")]
 pub enum Path { #[default] Auto, Gateway, Portal }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
-pub struct Server { pub host: String, pub path: Path, pub pin: String }
+pub struct Server { pub host: String, pub path: Path, pub pin: String, pub accounts: Vec<Account>, pub account: usize }
+
+/// A Microsoft sign-in with its own browser folder. Number 0 is shared by all servers.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct Account { pub id: u32, pub user: String, pub known: bool }
+impl Server {
+    pub fn new(host: String) -> Server { Server { host, accounts: vec![Account::default()], ..Default::default() } }
+    pub fn id(&self) -> u32 { self.accounts.get(self.account).map_or(0, |a| a.id) }
+}
+impl Account {
+    pub fn name(&self) -> &str { if !self.user.is_empty() { &self.user } else if self.id == 0 { "Default account" } else { "New account" } }
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
-pub struct Config { pub servers: Vec<Server>, pub selected: usize, pub keep: bool, pub boot: bool, pub known: bool, pub updates: bool, pub checked: u64 }
+pub struct Config { pub servers: Vec<Server>, pub selected: usize, pub keep: bool, pub boot: bool, pub known: bool, pub updates: bool, pub checked: u64, pub auto: bool, pub retry: bool, pub silent: bool }
 impl Default for Config {
     fn default() -> Self {
-        Config { servers: vec![], selected: 0, keep: true, boot: false, known: false, updates: true, checked: 0 }
+        Config { servers: vec![], selected: 0, keep: true, boot: false, known: false, updates: true, checked: 0, auto: false, retry: true, silent: false }
     }
 }
 
 pub fn dir() -> PathBuf {
     std::env::var_os("VPN_CONNECT_DATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("VPN Connect"))
 }
-pub fn browser_dir() -> PathBuf { dir().join("browser") }
+pub fn browser_dir(id: u32) -> PathBuf { if id == 0 { dir().join("browser") } else { dir().join("accounts").join(id.to_string()) } }
 pub fn logo_file(host: &str) -> PathBuf { dir().join("logos").join(host.replace(':', "_").to_lowercase()) }
 
 impl Config {
     pub fn load() -> Config {
         let mut c: Config = std::fs::read(dir().join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         c.servers.retain(|s| vpn_core::proto::valid_host(&s.host));
+        for s in &mut c.servers {
+            if s.accounts.is_empty() { s.accounts.push(Account::default()); }
+            s.account = s.account.min(s.accounts.len() - 1);
+        }
         c.selected = c.selected.min(c.servers.len().saturating_sub(1));
         c
     }
@@ -40,8 +56,21 @@ impl Config {
     }
     /// The chosen server, or an empty one before the first is added.
     pub fn server(&self) -> &Server {
-        static NONE: Server = Server { host: String::new(), path: Path::Auto, pin: String::new() };
+        static NONE: Server = Server { host: String::new(), path: Path::Auto, pin: String::new(), accounts: vec![], account: 0 };
         self.servers.get(self.selected).unwrap_or(&NONE)
+    }
+    /// Accounts with a saved sign-in.
+    pub fn saved(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.servers.iter().flat_map(|s| &s.accounts).filter(|a| a.known).map(|a| a.id).collect();
+        if self.known { v.push(0); }
+        v
+    }
+    pub fn set_known(&mut self, id: u32, on: bool) {
+        if id == 0 { self.known = on; } else { for a in self.servers.iter_mut().flat_map(|s| &mut s.accounts).filter(|a| a.id == id) { a.known = on; } }
+    }
+    pub fn new_id(&self) -> u32 {
+        let top = self.servers.iter().flat_map(|s| &s.accounts).map(|a| a.id).max().unwrap_or(0);
+        (top + 1..).find(|i| !browser_dir(*i).exists()).unwrap()
     }
 }
 

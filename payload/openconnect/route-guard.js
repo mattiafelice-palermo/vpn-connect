@@ -13,4 +13,30 @@ for (var e = new Enumerator(shell.Environment("Process")); !e.atEnd(); e.moveNex
     out.Close();
     WScript.Quit(1);
 }
+function note(text) {
+    var out = files.OpenTextFile(files.GetSpecialFolder(2) + "\\vpnc.log", 8, true);
+    out.WriteLine(text);
+    out.Close();
+}
+var reason = shell.Environment("Process")("reason");
+// The official script leaves the route to the VPN server on the old router. After a change of network that
+// router is gone, so the route is renewed through the present one before openconnect tries again.
+if (reason == "attempt-reconnect") {
+    var server = shell.Environment("Process")("VPNGATEWAY"), own = shell.Environment("Process")("INTERNAL_IP4_ADDRESS");
+    if (/^[0-9.]+$/.test(server)) {
+        var ask = shell.Exec("route.exe print -4 0.0.0.0");
+        ask.StdIn.Close();
+        var rows = ask.StdOut.ReadAll().split("\n"), best = null, router = "";
+        for (var i = 0; i < rows.length; i++) {
+            var m = rows[i].match(/^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+([0-9.]+)\s+[0-9.]+\s+([0-9]+)\s*$/);
+            if (m && m[1] != own && (best === null || Number(m[2]) < best)) { best = Number(m[2]); router = m[1]; }
+        }
+        if (router) {
+            var steps = ["route.exe delete " + server + " mask 255.255.255.255", "route.exe add " + server + " mask 255.255.255.255 " + router];
+            for (var k = 0; k < steps.length; k++) { var x = shell.Exec(steps[k]); x.StdIn.Close(); x.StdOut.ReadAll(); }
+            note("Route to the VPN server renewed through " + router);
+        } else note("No network yet");
+    }
+}
+if (reason == "reconnect") note("Connection restored");
 eval(files.OpenTextFile(here + "\\vpnc-script-win.js", 1).ReadAll());

@@ -56,6 +56,8 @@ pub struct Status {
     pub transport: String,
     pub cipher: String,
     pub hip_requested: bool,
+    /// Connected, but openconnect is trying to reach the gateway again
+    pub retrying: bool,
     pub failure: Option<Failure>,
 }
 

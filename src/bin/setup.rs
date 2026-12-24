@@ -221,7 +221,7 @@ fn uninstall(dir: &Path) -> Res {
 fn forget_user() {
     let d = known(&FOLDERID_LocalAppData).join(NAME);
     for f in ["config.json", "config.tmp"] { let _ = fs::remove_file(d.join(f)); }
-    for f in ["browser", "logos", "update"] { let _ = fs::remove_dir_all(d.join(f)); }
+    for f in ["browser", "accounts", "logos", "update"] { let _ = fs::remove_dir_all(d.join(f)); }
     let _ = fs::remove_dir(d);
 }
 /// A running program cannot delete itself, so Windows' command line does it a moment later.

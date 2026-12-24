@@ -1,6 +1,6 @@
 //! The embedded sign-in page. Exists only during a sign-in; closing it ends all of its processes.
 use crate::{config, http, post, Msg};
-use std::{cell::{Cell, RefCell}, rc::Rc, sync::atomic::{AtomicBool, Ordering::SeqCst}};
+use std::{cell::{Cell, RefCell}, rc::Rc, sync::atomic::{AtomicU32, Ordering::SeqCst}};
 use vpn_core::{saml::Start, wide};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{core::{Interface, Result, HSTRING, PCWSTR, PWSTR}, Win32::{Foundation::*, Security::Cryptography::*, System::Com::CoTaskMemFree}};
@@ -15,13 +15,13 @@ fn is_cb(u: &str) -> bool { u.starts_with("globalprotectcallback:") }
 const FIND: &str = r#"(()=>{const m=document.documentElement.innerHTML.match(/globalprotectcallback:[A-Za-z0-9+\/=%_-]{20,}/);return m?m[0]:''})()"#;
 
 impl Browser {
-    pub fn open(host: HWND, gen: u32, gateway: String, start: Start, pin: Option<String>) -> Browser {
+    pub fn open(host: HWND, account: u32, gen: u32, gateway: String, start: Start, pin: Option<String>) -> Browser {
         let (ctl, closed) = (Rc::new(RefCell::new(None)), Rc::new(Cell::new(false)));
         let (c2, x2) = (ctl.clone(), closed.clone());
         let opts = CoreWebView2EnvironmentOptions::default();
-        unsafe { opts.set_allow_single_sign_on_using_os_primary_account(!cfg!(feature = "demo")); }
+        unsafe { opts.set_allow_single_sign_on_using_os_primary_account(account == 0 && !cfg!(feature = "demo")); }
         let opts: ICoreWebView2EnvironmentOptions = opts.into();
-        let dir = HSTRING::from(config::browser_dir().as_os_str());
+        let dir = HSTRING::from(config::browser_dir(account).as_os_str());
         let r = unsafe { CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &dir, &opts, &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |hr, env| {
             let Some(env) = env.filter(|_| hr.is_ok() && !x2.get()) else { if !x2.get() { post(Msg::BrowserFailed(gen)); } return Ok(()) };
             env.CreateCoreWebView2Controller(host, &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |hr, c| {
@@ -149,19 +149,19 @@ fn pem_pin(pem: &str) -> Option<String> {
     }
 }
 
-/// Deletes the saved Microsoft sign-in. Browser processes need a moment to let go of their files.
-pub fn forget() {
-    if BUSY.swap(true, SeqCst) { return; }
-    std::thread::spawn(|| {
-        let d = config::browser_dir();
+/// Deletes the saved Microsoft sign-in of an account. Browser processes need a moment to let go of their files.
+pub fn forget(account: u32) {
+    BUSY.fetch_add(1, SeqCst);
+    std::thread::spawn(move || {
+        let d = config::browser_dir(account);
         let ok = (0..40).any(|i| {
             if i > 0 { std::thread::sleep(std::time::Duration::from_millis(250)); }
             !d.exists() || std::fs::remove_dir_all(&d).is_ok()
         });
-        BUSY.store(false, SeqCst);
-        post(Msg::Forgotten(ok));
+        BUSY.fetch_sub(1, SeqCst);
+        post(Msg::Forgotten(account, ok));
     });
 }
-static BUSY: AtomicBool = AtomicBool::new(false);
+static BUSY: AtomicU32 = AtomicU32::new(0);
 /// A new sign-in must not start in a folder that is being deleted.
-pub fn forgetting() -> bool { BUSY.load(SeqCst) }
+pub fn forgetting() -> bool { BUSY.load(SeqCst) > 0 }

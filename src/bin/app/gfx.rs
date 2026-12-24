@@ -1,6 +1,6 @@
 //! Direct2D in software mode: a few MB instead of the ~20 MB a graphics-card device costs.
 use crate::config;
-use std::{cell::RefCell, collections::HashMap, path::Path};
+use std::{cell::{Cell, RefCell}, collections::HashMap, path::Path};
 use vpn_core::wide;
 use windows::{core::*, Win32::{Foundation::*, Graphics::{Direct2D::{Common::*, *}, DirectWrite::*, Dxgi::Common::*, Gdi::*, Imaging::*}, System::Com::*}};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -23,6 +23,23 @@ pub enum Al { L, Ce, Ri }
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum F { Reg, Med, Mono }
 
+/// Text, size, face, width, line height, wrapped, alignment
+type TextKey = (String, u16, F, u32, u32, bool, u8);
+/// The bitmap a frame is drawn into.
+struct Buf { dc: HDC, bm: HBITMAP, old: HGDIOBJ, bits: *mut u32, w: i32, h: i32 }
+impl Buf {
+    fn new(dc: HDC, w: i32, h: i32) -> Result<Buf> {
+        unsafe {
+            let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+            let mut bits = std::ptr::null_mut();
+            let bm = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let dc = CreateCompatibleDC(Some(dc));
+            Ok(Buf { dc, bm, old: SelectObject(dc, bm.into()), bits: bits as _, w, h })
+        }
+    }
+}
+impl Drop for Buf { fn drop(&mut self) { unsafe { SelectObject(self.dc, self.old); let _ = DeleteDC(self.dc); let _ = DeleteObject(self.bm.into()); } } }
+
 pub struct Logo { bmp: ID2D1Bitmap, pub w: f32, pub h: f32, plate: bool }
 pub struct Gfx {
     pub scale: f32,
@@ -35,8 +52,17 @@ pub struct Gfx {
     round: ID2D1StrokeStyle,
     dash: ID2D1StrokeStyle,
     dot: ID2D1StrokeStyle,
-    paths: RefCell<HashMap<&'static str, ID2D1PathGeometry>>,
-    fmts: RefCell<HashMap<(u16, F), IDWriteTextFormat>>,
+    paths: RefCell<HashMap<&'static str, (ID2D1PathGeometry, D2D_RECT_F)>>,
+    fmts: RefCell<HashMap<(u16, F), (IDWriteTextFormat, IDWriteInlineObject)>>,
+    texts: RefCell<HashMap<TextKey, (IDWriteTextLayout, u32)>>,
+    buf: RefCell<Option<Buf>>,
+    room: Cell<(i32, i32)>,
+    lut: RefCell<Vec<[f32; 4]>>,
+    tick: Cell<u32>,
+    alpha: Cell<f32>,
+    down: Cell<f32>,
+    at: Cell<(f32, f32)>,
+    dirty: Cell<R>,
     pub logo: Option<Logo>,
 }
 impl Drop for Gfx { fn drop(&mut self) { unsafe { let _ = self.dw.UnregisterFontFileLoader(&self.loader); } } }
@@ -62,60 +88,121 @@ impl Gfx {
             let round = st(D2D1_CAP_STYLE_ROUND, None, D2D1_DASH_STYLE_SOLID)?;
             let dash = st(D2D1_CAP_STYLE_FLAT, Some(&[2.0, 1.0]), D2D1_DASH_STYLE_CUSTOM)?;
             let dot = st(D2D1_CAP_STYLE_ROUND, Some(&[0.0, 2.0]), D2D1_DASH_STYLE_CUSTOM)?;
-            Ok(Gfx { scale, d2, dw, loader, fonts, rt, br, round, dash, dot, paths: Default::default(), fmts: Default::default(), logo: None })
+            Ok(Gfx { scale, d2, dw, loader, fonts, rt, br, round, dash, dot, paths: Default::default(), fmts: Default::default(), texts: Default::default(), buf: Default::default(), room: Default::default(), lut: Default::default(), tick: Cell::new(0), alpha: Cell::new(1.0), down: Cell::new(0.0), at: Cell::new((0.0, 0.0)), dirty: Cell::new(R::default()), logo: None })
         }
     }
 
-    /// Draws one frame. The 32-bit bitmap keeps its alpha, so Windows' glass shows through.
-    pub fn frame(&self, dc: HDC, w: i32, h: i32, f: impl FnOnce(&Gfx)) -> Result<()> {
+    /// Draws the part `(x, y, w, h)` (in pixels) of a window that is `size` large
+    /// and whose glow is placed for the width `glow`. The 32-bit bitmap keeps
+    /// its alpha, so Windows' glass shows through.
+    pub fn frame(&self, dc: HDC, (x, y, w, h): (i32, i32, i32, i32), size: (f32, f32), glow: f32, a: f32, f: impl FnOnce(&Gfx)) -> Result<()> {
         unsafe {
-            let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
-            let mut bits = std::ptr::null_mut();
-            let bm = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0)?;
-            let m = CreateCompatibleDC(Some(dc));
-            let old = SelectObject(m, bm.into());
-            let ok = self.rt.BindDC(m, &RECT { left: 0, top: 0, right: w, bottom: h }).and_then(|_| {
-                self.rt.BeginDraw();
-                self.rt.Clear(Some(&D2D1_COLOR_F::default()));
-                f(self);
-                self.rt.EndDraw(None, None)
-            }).and_then(|_| BitBlt(dc, 0, 0, w, h, Some(m), 0, 0, SRCCOPY));
-            SelectObject(m, old);
-            let _ = DeleteDC(m);
-            let _ = DeleteObject(bm.into());
+            let mut b = self.buf.borrow_mut();
+            if b.as_ref().is_none_or(|b| b.w < w || b.h < h) { *b = None; let m = self.room.get(); *b = Some(Buf::new(dc, w.max(m.0), h.max(m.1))?); }
+            let b = b.as_ref().unwrap();
+            let _ = GdiFlush();
+            self.sky(b, (x, y, w, h), (glow, size.1), a);
+            self.at.set((-x as f32 / self.scale, -y as f32 / self.scale));
+            self.dirty.set(r(x as f32 / self.scale, y as f32 / self.scale, w as f32 / self.scale, h as f32 / self.scale));
+            self.tick.set(self.tick.get().wrapping_add(1));
+            self.rt.BindDC(b.dc, &RECT { left: 0, top: 0, right: w, bottom: h })?;
+            self.rt.BeginDraw();
+            self.enter(1.0, 0.0);
+            f(self);
+            self.enter(1.0, 0.0);
+            self.rt.EndDraw(None, None)?;
+            let ok = BitBlt(dc, x, y, w, h, Some(b.dc), 0, 0, SRCCOPY);
+            let t = self.tick.get();
+            if self.dirty.get().w >= size.0 && self.dirty.get().h >= size.1 { self.texts.borrow_mut().retain(|_, v| v.1 == t); }
             ok
         }
     }
-
+    /// Gives the frame's memory back once nothing moves.
+    pub fn rest(&self) { *self.buf.borrow_mut() = None; self.room.set((0, 0)); }
+    /// The window is about to grow to this size: one bitmap serves all of its frames.
+    pub fn reserve(&self, w: i32, h: i32) { *self.buf.borrow_mut() = None; self.room.set((w, h)); }
+    /// Everything drawn from here on is this visible and this much lower.
+    pub fn enter(&self, alpha: f32, down: f32) {
+        self.alpha.set(alpha);
+        self.down.set(self.snap(down));
+        self.place(0.0, 0.0, 1.0);
+    }
+    pub fn snap(&self, v: f32) -> f32 { (v * self.scale).round() / self.scale }
+    fn place(&self, x: f32, y: f32, k: f32) {
+        let o = self.at.get();
+        unsafe { self.rt.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x + o.0, M32: y + o.1 + self.down.get() }); }
+    }
+    /// Whether any of `b` lies in the part being drawn.
+    fn seen(&self, b: R) -> bool {
+        let (d, y) = (self.dirty.get(), b.y + self.down.get());
+        b.x < d.x + d.w + 2.0 && b.x + b.w > d.x - 2.0 && y < d.y + d.h + 2.0 && y + b.h > d.y - 2.0
+    }
+    /// The design's sky: pale blue to slate with a warm glow, see-through so Windows' blur shows behind it.
+    /// Written straight into the bitmap, which takes a fraction of the time two gradient brushes need.
+    fn sky(&self, b: &Buf, (x0, y0, w, h): (i32, i32, i32, i32), (fw, fh): (f32, f32), a: f32) {
+        const N: usize = 2048;
+        type S<'a> = &'a [(f32, u32, f32)];
+        let at = |v: S, p: f32| -> [f32; 4] {
+            let i = v.iter().position(|s| s.0 >= p).unwrap_or(v.len() - 1).max(1);
+            let (l, r) = (v[i - 1], v[i]);
+            let k = ((p - l.0) / (r.0 - l.0)).clamp(0.0, 1.0);
+            let c = |s: u32| { let f = |c: u32| (c >> s & 255) as f32; f(l.1) + (f(r.1) - f(l.1)) * k };
+            [c(16), c(8), c(0), l.2 + (r.2 - l.2) * k]
+        };
+        let mut t = self.lut.borrow_mut();
+        if t.is_empty() {
+            let blue: S = &[(0.0, 0xCBE8F8, a), (0.45, 0xAFDAEE, a), (0.75, 0x9CC6DB, a), (1.0, 0x98B6C5, a)];
+            let sun: S = &[(0.0, 0xFFEBD3, 0.95), (0.45, 0xFCEAD6, 0.6), (1.0, 0xE6E9E6, 0.0)];
+            for i in 0..N { t.push(at(blue, (i as f32 + 0.5) / N as f32)); }
+            // Looked up by the square of the distance, which saves a root per pixel
+            for i in 0..N { t.push(at(sun, ((i as f32 + 0.5) / N as f32).sqrt())); }
+            for v in t.iter_mut() { for i in 0..3 { v[i] *= v[3]; } v[3] *= 255.0; }
+        }
+        let pack = |v: &[f32; 4]| ((v[3] + 0.5) as u32) << 24 | ((v[0] + 0.5) as u32) << 16 | ((v[1] + 0.5) as u32) << 8 | (v[2] + 0.5) as u32;
+        let px = 1.0 / self.scale;
+        let (dx, dy) = ((fw * 0.1).max(1.0), fh);
+        let len = dx * dx + dy * dy;
+        // The blue runs in slanted lines, so each row is the one above it, moved sideways: one strip holds them all
+        let lean = dy / dx;
+        let strip: Vec<u32> = (0..w as usize + (h as f32 * lean) as usize + 2).map(|i| {
+            let p = (((x0 as f32 + i as f32 + 0.5) * px - fw * 0.45) * dx + (y0 as f32 + 0.5) * px * dy) / len;
+            pack(&t[((p * N as f32) as i32).clamp(0, N as i32 - 1) as usize])
+        }).collect();
+        // The glow and how much of the blue it lets through, in 256ths
+        let sun: Vec<(u32, u32)> = t[N..].iter().map(|v| (pack(v), 256 - (v[3] * 256.0 / 255.0 + 0.5) as u32)).collect();
+        let (sx, sy, rad) = (fw * 0.73, fh * 0.2, (fh * 0.24).min(180.0));
+        let q = N as f32 / (rad * rad);
+        for row in 0..h {
+            let line = unsafe { std::slice::from_raw_parts_mut(b.bits.add((row * b.w) as usize), w as usize) };
+            line.copy_from_slice(&strip[(row as f32 * lean + 0.5) as usize..][..w as usize]);
+            let v = (y0 + row) as f32 * px + px / 2.0 - sy;
+            if v.abs() >= rad { continue; }
+            let half = (rad * rad - v * v).sqrt();
+            let lo = (((sx - half) * self.scale) as i32 - x0).clamp(0, w);
+            let hi = (((sx + half) * self.scale) as i32 + 1 - x0).clamp(0, w);
+            let mut u = (x0 + lo) as f32 * px + px / 2.0 - sx;
+            for o in &mut line[lo as usize..hi.max(lo) as usize] {
+                if let Some(&(s, k)) = sun.get(((u * u + v * v) * q) as usize) {
+                    // Two colours at a time
+                    *o = s + (((*o & 0xff00ff) * k + 0x800080) >> 8 & 0xff00ff) + (((*o >> 8 & 0xff00ff) * k + 0x800080) & 0xff00ff00);
+                }
+                u += px;
+            }
+        }
+    }
     fn ink(&self, c: C) -> &ID2D1SolidColorBrush {
         let f = |s: u32| ((c.0 >> s) & 255) as f32 / 255.0;
-        unsafe { self.br.SetColor(&D2D1_COLOR_F { r: f(16), g: f(8), b: f(0), a: c.1 }) };
+        unsafe { self.br.SetColor(&D2D1_COLOR_F { r: f(16), g: f(8), b: f(0), a: c.1 * self.alpha.get() }) };
         &self.br
     }
     pub fn fill(&self, b: R, rad: f32, c: C) {
-        if c.1 == 0.0 { return; }
+        if c.1 == 0.0 || !self.seen(b) { return; }
         unsafe { if rad > 0.0 { self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: b.d(), radiusX: rad, radiusY: rad }, self.ink(c)) } else { self.rt.FillRectangle(&b.d(), self.ink(c)) } }
     }
-    pub fn ring(&self, b: R, rad: f32, w: f32, c: C) { unsafe { self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: b.inset(w / 2.0).d(), radiusX: rad - w / 2.0, radiusY: rad - w / 2.0 }, self.ink(c), w, None) } }
-    /// The design's sky: pale blue to slate with a warm glow, see-through so Windows' blur shows behind it.
-    pub fn glass(&self, w: f32, h: f32, a: f32) {
-        let col = |c: u32, a: f32| D2D1_COLOR_F { r: (c >> 16 & 255) as f32 / 255.0, g: (c >> 8 & 255) as f32 / 255.0, b: (c & 255) as f32 / 255.0, a };
-        let all = D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h };
-        let go = || -> Result<()> { unsafe {
-            let st = |v: &[(f32, u32, f32)]| self.rt.CreateGradientStopCollection(&v.iter().map(|s| D2D1_GRADIENT_STOP { position: s.0, color: col(s.1, s.2) }).collect::<Vec<_>>(), D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP);
-            let sky = st(&[(0.0, 0xCBE8F8, a), (0.45, 0xAFDAEE, a), (0.75, 0x9CC6DB, a), (1.0, 0x98B6C5, a)])?;
-            let b = self.rt.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: w * 0.45, Y: 0.0 }, endPoint: Vector2 { X: w * 0.55, Y: h } }, None, &sky)?;
-            self.rt.FillRectangle(&all, &b);
-            let sun = st(&[(0.0, 0xFFEBD3, 0.95), (0.45, 0xFCEAD6, 0.6), (1.0, 0xE6E9E6, 0.0)])?;
-            let r = (h * 0.24).min(180.0);
-            let b = self.rt.CreateRadialGradientBrush(&D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: Vector2 { X: w * 0.73, Y: h * 0.2 }, gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 }, radiusX: r, radiusY: r }, None, &sun)?;
-            self.rt.FillRectangle(&all, &b);
-            Ok(())
-        } };
-        let _ = go();
-    }
+    pub fn ring(&self, b: R, rad: f32, w: f32, c: C) { if c.1 > 0.0 && self.seen(b) { unsafe { self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: b.inset(w / 2.0).d(), radiusX: rad - w / 2.0, radiusY: rad - w / 2.0 }, self.ink(c), w, None) } } }
     /// Rounds only the chosen corners: left top, right top, right bottom, left bottom.
     pub fn fill_corners(&self, b: R, rad: f32, on: [bool; 4], c: C) {
+        if !self.seen(b) { return; }
         let q = |i: usize| if on[i] { rad } else { 0.0 };
         let go = || -> Result<()> { unsafe {
             let g = self.d2.CreatePathGeometry()?;
@@ -133,14 +220,20 @@ impl Gfx {
         } };
         let _ = go();
     }
-    /// 0 solid, 1 dashed, 2 dotted
-    pub fn hline(&self, x: f32, x2: f32, y: f32, w: f32, style: u8, c: C) {
-        let s = match style { 0 => None, 1 => Some(&self.dash), _ => Some(&self.dot) };
+    /// 0 solid, 1 dashed, 2 dotted. `flow` moves the dashes along, in line widths.
+    pub fn hline(&self, x: f32, x2: f32, y: f32, w: f32, style: u8, flow: f32, c: C) {
+        if x2 <= x || !self.seen(r(x, y - w, x2 - x, w * 2.0)) { return; }
+        let moved = (style == 1 && flow != 0.0).then(|| unsafe { self.d2.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_FLAT, endCap: D2D1_CAP_STYLE_FLAT, dashCap: D2D1_CAP_STYLE_FLAT, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, dashStyle: D2D1_DASH_STYLE_CUSTOM, dashOffset: 3.0 - flow % 3.0 }, Some(&[2.0, 1.0])).ok() }).flatten();
+        let s = match style { 0 => None, 1 => moved.as_ref().or(Some(&self.dash)), _ => Some(&self.dot) };
         let o = if style == 2 { w / 2.0 } else { 0.0 };
         unsafe { self.rt.DrawLine(Vector2 { X: x + o, Y: y }, Vector2 { X: x2 - o, Y: y }, self.ink(c), w, s) }
     }
-    pub fn line(&self, a: (f32, f32), b: (f32, f32), w: f32, c: C) { unsafe { self.rt.DrawLine(Vector2 { X: a.0, Y: a.1 }, Vector2 { X: b.0, Y: b.1 }, self.ink(c), w, &self.round) } }
+    pub fn line(&self, a: (f32, f32), b: (f32, f32), w: f32, c: C) {
+        if !self.seen(r(a.0.min(b.0) - w, a.1.min(b.1) - w, (a.0 - b.0).abs() + 2.0 * w, (a.1 - b.1).abs() + 2.0 * w)) { return; }
+        unsafe { self.rt.DrawLine(Vector2 { X: a.0, Y: a.1 }, Vector2 { X: b.0, Y: b.1 }, self.ink(c), w, &self.round) }
+    }
     pub fn circle(&self, x: f32, y: f32, rad: f32, w: f32, c: C) {
+        if !self.seen(r(x - rad - w, y - rad - w, 2.0 * (rad + w), 2.0 * (rad + w))) { return; }
         let e = D2D1_ELLIPSE { point: Vector2 { X: x, Y: y }, radiusX: rad, radiusY: rad };
         unsafe { if w > 0.0 { self.rt.DrawEllipse(&e, self.ink(c), w, None) } else { self.rt.FillEllipse(&e, self.ink(c)) } }
     }
@@ -161,12 +254,14 @@ impl Gfx {
     /// Strokes an SVG path (the same path data as the design), scaled by `k` and placed at x, y.
     pub fn svg(&self, d: &'static str, x: f32, y: f32, k: f32, w: f32, c: C) {
         let mut m = self.paths.borrow_mut();
-        if !m.contains_key(d) { if let Ok(g) = self.path(d) { m.insert(d, g); } }
-        let Some(g) = m.get(d) else { return };
+        if !m.contains_key(d) { if let Ok(g) = self.path(d) { // Open outlines have no bounds of their own, only as strokes
+            let b = unsafe { g.GetWidenedBounds(w, &self.round, None, 0.25) }.unwrap_or(D2D_RECT_F { left: -99.0, top: -99.0, right: 199.0, bottom: 199.0 }); m.insert(d, (g, b)); } }
+        let Some((g, b)) = m.get(d) else { return };
+        if !self.seen(r(x + b.left * k - w, y + b.top * k - w, (b.right - b.left) * k + 2.0 * w, (b.bottom - b.top) * k + 2.0 * w)) { return; }
         unsafe {
-            self.rt.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x, M32: y });
+            self.place(x, y, k);
             self.rt.DrawGeometry(g, self.ink(c), w, &self.round);
-            self.rt.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 });
+            self.place(0.0, 0.0, 1.0);
         }
     }
     fn path(&self, d: &str) -> Result<ID2D1PathGeometry> {
@@ -217,29 +312,34 @@ impl Gfx {
     }
 
     fn layout(&self, s: &str, size: f32, f: F, w: f32, lh: f32, wrap: bool, al: Al) -> Result<IDWriteTextLayout> {
+        // The same words are drawn many times while something moves
+        let id = (s.to_string(), (size * 10.0) as u16, f, w.to_bits(), lh.to_bits(), wrap, al as u8);
+        if let Some(t) = self.texts.borrow_mut().get_mut(&id) { t.1 = self.tick.get(); return Ok(t.0.clone()); }
         unsafe {
             let mut m = self.fmts.borrow_mut();
             let key = ((size * 10.0) as u16, f);
             if !m.contains_key(&key) {
                 let (fam, col) = if f == F::Mono { (w!("Cascadia Mono"), None) } else { (w!("Roboto"), Some(self.fonts.cast::<IDWriteFontCollection>()?)) };
                 let t = self.dw.CreateTextFormat(fam, col.as_ref(), if f == F::Med { DWRITE_FONT_WEIGHT_MEDIUM } else { DWRITE_FONT_WEIGHT_NORMAL }, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en"))?;
-                m.insert(key, t);
+                let sign = self.dw.CreateEllipsisTrimmingSign(&t)?;
+                m.insert(key, (t, sign));
             }
             let u: Vec<u16> = s.encode_utf16().collect();
-            let l = self.dw.CreateTextLayout(&u, &m[&key], w.max(1.0), 10000.0)?;
+            let l = self.dw.CreateTextLayout(&u, &m[&key].0, w.max(1.0), 10000.0)?;
             // Same baseline as a browser: line height split evenly around Roboto's ascent and descent
             l.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, lh, (lh - 1.1719 * size) / 2.0 + 0.9277 * size)?;
             l.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_EMERGENCY_BREAK } else { DWRITE_WORD_WRAPPING_NO_WRAP })?;
             l.SetTextAlignment(match al { Al::L => DWRITE_TEXT_ALIGNMENT_LEADING, Al::Ce => DWRITE_TEXT_ALIGNMENT_CENTER, Al::Ri => DWRITE_TEXT_ALIGNMENT_TRAILING })?;
             if !wrap {
-                let sign = self.dw.CreateEllipsisTrimmingSign(&m[&key])?;
-                l.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() }, &sign)?;
+                l.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() }, &m[&key].1)?;
             }
+            self.texts.borrow_mut().insert(id, (l.clone(), self.tick.get()));
             Ok(l)
         }
     }
     /// One line, centred vertically in `b`, shortened with an ellipsis if needed.
     pub fn text(&self, s: &str, b: R, size: f32, f: F, c: C, al: Al) {
+        if !self.seen(b) { return; }
         if let Ok(l) = self.layout(s, size, f, b.w, b.h, false, al) { unsafe { self.rt.DrawTextLayout(Vector2 { X: b.x, Y: b.y }, &l, self.ink(c), D2D1_DRAW_TEXT_OPTIONS_NONE) } }
     }
     /// Wrapped text. Returns its height; draws only when `c` is given.
@@ -248,7 +348,7 @@ impl Gfx {
         let mut m = DWRITE_TEXT_METRICS::default();
         unsafe {
             let _ = l.GetMetrics(&mut m);
-            if let Some(c) = c { self.rt.DrawTextLayout(Vector2 { X: x, Y: y }, &l, self.ink(c), D2D1_DRAW_TEXT_OPTIONS_NONE); }
+            if let Some(c) = c.filter(|_| self.seen(r(x, y, w, m.lineCount as f32 * lh))) { self.rt.DrawTextLayout(Vector2 { X: x, Y: y }, &l, self.ink(c), D2D1_DRAW_TEXT_OPTIONS_NONE); }
         }
         m.lineCount as f32 * lh
     }
@@ -301,9 +401,9 @@ impl Gfx {
     }
     pub fn draw_logo(&self, cx: f32, y: f32) {
         let Some(l) = &self.logo else { return };
-        let snap = |v: f32| (v * self.scale).round() / self.scale;
-        let b = r(snap(cx - l.w / 2.0), snap(y), l.w, l.h);
+        let b = r(self.snap(cx - l.w / 2.0), self.snap(y), l.w, l.h);
+        if !self.seen(b.inset(-10.0)) { return; }
         if l.plate { self.fill(b.inset(-10.0), 8.0, rgb(0x174B62)); }
-        unsafe { self.rt.DrawBitmap(&l.bmp, Some(&b.d()), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) }
+        unsafe { self.rt.DrawBitmap(&l.bmp, Some(&b.d()), self.alpha.get(), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) }
     }
 }

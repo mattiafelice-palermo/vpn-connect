@@ -1,15 +1,20 @@
-//! Tunnel figures straight from Windows, read only while the Stats page is open.
+//! Tunnel figures straight from Windows, read only while the window is open.
 use std::net::Ipv4Addr;
 use windows::Win32::{NetworkManagement::{IpHelper::*, Ndis::NET_LUID_LH}, Networking::WinSock::*};
 
 #[derive(Default, Clone)]
-pub struct Sample { pub rx: u64, pub tx: u64, pub mtu: u32, pub dns: Option<Ipv4Addr>, pub routes: String }
+pub struct Sample { pub rx: u64, pub tx: u64, pub mtu: u32, pub dns: Option<Ipv4Addr>, pub routes: String, pub luid: Option<u64> }
 
 fn ip(a: &SOCKADDR_INET) -> Option<Ipv4Addr> { unsafe { (a.si_family == AF_INET).then(|| Ipv4Addr::from(u32::from_be(a.Ipv4.sin_addr.S_un.S_addr))) } }
 
-pub fn sample(address: &str) -> Option<Sample> {
+/// Counts traffic. The rest is taken over from `last` unless `full` asks for it.
+pub fn sample(address: &str, last: &Sample, full: bool) -> Option<Sample> {
     let me: Ipv4Addr = address.parse().ok()?;
     unsafe {
+        if let Some(l) = last.luid.filter(|_| !full) {
+            let mut row = MIB_IF_ROW2 { InterfaceLuid: NET_LUID_LH { Value: l }, ..Default::default() };
+            if GetIfEntry2(&mut row).is_ok() { return Some(Sample { rx: row.InOctets, tx: row.OutOctets, ..last.clone() }); }
+        }
         let mut t = std::ptr::null_mut();
         GetUnicastIpAddressTable(AF_INET, &mut t).ok().ok()?;
         let luid = std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize).iter().find(|r| ip(&r.Address) == Some(me)).map(|r| r.InterfaceLuid);
@@ -17,7 +22,7 @@ pub fn sample(address: &str) -> Option<Sample> {
         let luid = luid?;
         let mut row = MIB_IF_ROW2 { InterfaceLuid: luid, ..Default::default() };
         GetIfEntry2(&mut row).ok().ok()?;
-        Some(Sample { rx: row.InOctets, tx: row.OutOctets, mtu: ip_mtu(luid).unwrap_or(row.Mtu), dns: dns(luid), routes: routes(luid, me) })
+        Some(Sample { rx: row.InOctets, tx: row.OutOctets, mtu: ip_mtu(luid).unwrap_or(row.Mtu), dns: dns(luid), routes: routes(luid, me), luid: Some(luid.Value) })
     }
 }
 

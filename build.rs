@@ -32,7 +32,7 @@ fn main() {
     let rc = rc();
     for (bin, manifest, desc) in [("vpn-connect", "app", "VPN Connect"), ("vpn-connect-service", "app", "VPN Connect background service"), ("setup", "setup", "VPN Connect setup")] {
         let v = ver.replace('.', ",");
-        let src = format!("1 ICON \"{root}/assets/app.ico\"\n2 ICON \"{root}/assets/connected.ico\"\n1 24 \"{root}/assets/{manifest}.manifest\"\n1 VERSIONINFO\nFILEVERSION {v},0\nPRODUCTVERSION {v},0\nBEGIN\nBLOCK \"StringFileInfo\"\nBEGIN\nBLOCK \"040904b0\"\nBEGIN\nVALUE \"FileDescription\", \"{desc}\"\nVALUE \"ProductName\", \"VPN Connect\"\nVALUE \"FileVersion\", \"{ver}\"\nVALUE \"ProductVersion\", \"{ver}\"\nVALUE \"LegalCopyright\", \"GPL-3.0-or-later\"\nEND\nEND\nBLOCK \"VarFileInfo\"\nBEGIN\nVALUE \"Translation\", 0x409, 1200\nEND\nEND\n");
+        let src = format!("1 ICON \"{root}/assets/app.ico\"\n2 ICON \"{root}/assets/connected.ico\"\n3 ICON \"{root}/assets/problem.ico\"\n1 24 \"{root}/assets/{manifest}.manifest\"\n1 VERSIONINFO\nFILEVERSION {v},0\nPRODUCTVERSION {v},0\nBEGIN\nBLOCK \"StringFileInfo\"\nBEGIN\nBLOCK \"040904b0\"\nBEGIN\nVALUE \"FileDescription\", \"{desc}\"\nVALUE \"ProductName\", \"VPN Connect\"\nVALUE \"FileVersion\", \"{ver}\"\nVALUE \"ProductVersion\", \"{ver}\"\nVALUE \"LegalCopyright\", \"GPL-3.0-or-later\"\nEND\nEND\nBLOCK \"VarFileInfo\"\nBEGIN\nVALUE \"Translation\", 0x409, 1200\nEND\nEND\n");
         let (f, res) = (out.join(format!("{bin}.rc")), out.join(format!("{bin}.res")));
         fs::write(&f, src).unwrap();
         assert!(Command::new(&rc).args(["/nologo", "/fo"]).arg(&res).arg(&f).status().unwrap().success());

@@ -16,6 +16,14 @@ fn main() {
     say("ESP session established with server");
     say("Configured as 10.20.30.40, with SSL disconnected and ESP established");
     say("Using Wintun device 'VPN Connect', index 42");
+    let early = args.iter().any(|a| a == "--user=early");
+    if early || args.iter().any(|a| a == "--user=retry") {
+        sleep(Duration::from_millis(if early { 300 } else { 5000 }));
+        for l in ["GPST Dead Peer Detection detected dead peer!", "Failed to reconnect to host vpn.example.com: timed out", "sleep 10s, remaining timeout 60s"] { eprintln!("{l}"); }
+        sleep(Duration::from_secs(4));
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("vpnc.log")).unwrap();
+        let _ = writeln!(f, "Connection restored");
+    }
     let t = std::time::Instant::now(); while !STOP.load(SeqCst) { sleep(Duration::from_millis(20)); if args.iter().any(|a| a == "--user=dropped") && t.elapsed().as_millis() > 3000 { eprintln!("Session terminated by server"); std::process::exit(1); } }
     say("Logout successful."); say("User cancelled (SIGINT/SIGTERM); exiting.");
 }

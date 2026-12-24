@@ -7,6 +7,8 @@ mod flow;
 mod gfx;
 mod http;
 mod link;
+mod motion;
+mod net;
 mod stats;
 mod ui;
 mod update;
@@ -15,7 +17,8 @@ use browser::Browser;
 use config::Config;
 use edit::Edit;
 use flow::{Fail, Ready, Stage};
-use gfx::Gfx;
+use gfx::{Gfx, R};
+use motion::{glide, Motion};
 use std::{cell::{Cell, RefCell}, collections::VecDeque, sync::{atomic::{AtomicIsize, Ordering::SeqCst}, Arc}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use ui::{Hit, Id, Page, P};
 use vpn_core::{pipe::Pipe, proto::{self, Event, Failure, Phase, Request, Secret, Status}, saml::{self, Start}, wide};
@@ -35,9 +38,11 @@ const T_ANIM: usize = 2;
 const T_TICK: usize = 3;
 const T_QUIT: usize = 4;
 const T_UPDATE: usize = 5;
+const T_RETRY: usize = 6;
+const T_WARN: usize = 7;
 
 #[derive(Clone, PartialEq, Debug)]
-pub enum View { Disconnected, Checking, Signin, Connecting(u8), Connected, Disconnecting, Failed(&'static str, String) }
+pub enum View { Disconnected, Checking, Signin, Connecting(u8), Connected, Waiting, Disconnecting, Failed(&'static str, String) }
 
 pub enum Msg {
     Log(String),
@@ -53,7 +58,8 @@ pub enum Msg {
     LinkDown(Option<String>),
     Service(Event),
     Latency(Option<u32>),
-    Forgotten(bool),
+    Forgotten(u32, bool),
+    Network,
     Checked(bool, std::result::Result<Option<update::Release>, String>),
     Approve,
     Updated(std::result::Result<bool, String>),
@@ -67,7 +73,8 @@ pub fn post(m: Msg) {
     unsafe { if PostMessageW(Some(h), WM_MSG, WPARAM(0), LPARAM(p as isize)).is_err() { drop(Box::from_raw(p)); } }
 }
 
-struct Anim { from: RECT, to: RECT, t0: Instant, open: bool }
+/// `at` runs from 0 to 1.
+struct Anim { from: RECT, to: RECT, last: Option<Instant>, at: f32, open: bool }
 
 pub struct App {
     h: HWND,
@@ -97,11 +104,22 @@ pub struct App {
     hits: Vec<Hit>,
     pub status: Status,
     pub speed: VecDeque<(f32, f32)>,
+    pub motion: Motion,
+    /// When the app started, the page changed, the heading changed, anything was said, the chart moved
+    pub born: Instant,
+    pub turned: Instant,
+    pub headed: Instant,
+    pub said: Instant,
+    pub moved: Instant,
+    drawn: Page,
+    /// The figures that change every second
+    live: R,
     pub sample: stats::Sample,
     last: Option<(Instant, u64, u64)>,
     pub latency: Option<Option<u32>>,
     ticks: u32,
-    pub log: VecDeque<(u64, String)>,
+    /// Each line with the width it was measured for and its height there
+    pub log: VecDeque<(Cell<(f32, f32)>, String)>,
     pub chart_x: Option<f32>,
     gen: u32,
     stage: Stage,
@@ -110,6 +128,18 @@ pub struct App {
     browser: Option<Browser>,
     link: Option<Arc<Pipe>>,
     quitting: bool,
+    /// The connection should be up: keep trying until the person says otherwise
+    want: bool,
+    /// This attempt was not started by the person
+    auto: bool,
+    tries: u32,
+    /// Since the connection was last up: is it missing, was it up before, and does the person know
+    outage: bool,
+    lost: bool,
+    told: bool,
+    online: bool,
+    pub why: String,
+    pub next: Option<Instant>,
     pub update: update::State,
     tray_on: Option<bool>,
 }
@@ -131,8 +161,26 @@ fn scale(h: HWND) -> f32 { unsafe { GetDpiForWindow(h).max(96) as f32 / 96.0 } }
 impl App {
     fn k(&self) -> f32 { scale(self.h) }
     fn redraw(&self) { unsafe { let _ = InvalidateRect(Some(self.h), None, false); } }
+    fn redraw_part(&self, a: R) {
+        let k = self.k();
+        let c = RECT { left: (a.x * k).floor() as i32 - 1, top: (a.y * k).floor() as i32 - 1, right: ((a.x + a.w) * k).ceil() as i32 + 1, bottom: ((a.y + a.h) * k).ceil() as i32 + 1 };
+        unsafe { let _ = InvalidateRect(Some(self.h), Some(&c), false); }
+    }
+    /// Whether the next screen refresh needs a new frame.
+    fn moving(&self) -> bool { (self.anim.is_some() || self.motion.moving()) && self.visible() }
+    fn step(&mut self) {
+        if self.anim.is_some() { self.animate(); }
+        for a in self.motion.take() { self.redraw_part(a); }
+    }
     fn size(&self) -> (f32, f32) { let mut r = RECT::default(); unsafe { let _ = GetClientRect(self.h, &mut r); } let k = self.k(); (r.right as f32 / k, r.bottom as f32 / k) }
     pub fn split(&self) -> bool { self.open || self.anim.is_some() }
+    pub fn waiting(&self) -> String {
+        if !self.online { return "Waiting for a network connection.".into(); }
+        match self.next.map(|t| t.saturating_duration_since(Instant::now()).as_secs()) {
+            Some(s) if s > 1 => format!("{} Trying again in {s} seconds.", self.why),
+            _ => self.why.clone(),
+        }
+    }
     pub fn uptime(&self) -> String {
         let s = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()).saturating_sub(self.status.since);
         format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
@@ -142,7 +190,7 @@ impl App {
         #[cfg(feature = "demo")]
         { use std::io::Write; if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(config::dir().join("log.txt")) { let _ = writeln!(f, "{:.1} {s}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64() % 1000.0); } }
         if self.log.len() >= 500 { self.log.pop_front(); }
-        self.log.push_back((0, proto::redact(&s, &[])));
+        self.log.push_back((Default::default(), proto::redact(&s, &[])));
         if self.page == Page::Log { self.redraw(); }
     }
     fn timer(&self, id: usize, ms: u32) { unsafe { SetTimer(Some(self.h), id, ms, None); } }
@@ -153,41 +201,135 @@ impl App {
         if self.view == v { return; }
         #[cfg(feature = "demo")]
         self.note(format!("VIEW {v:?}"));
-        self.view = v;
+        let old = std::mem::replace(&mut self.view, v);
+        self.said = Instant::now();
+        if std::mem::discriminant(&old) != std::mem::discriminant(&self.view) && !matches!((&old, &self.view), (View::Signin, View::Checking) | (View::Checking, View::Signin)) { self.headed = self.said; }
         self.stop(T_REVEAL);
+        if self.view != View::Waiting { self.stop(T_RETRY); self.next = None; }
         if self.view == View::Connected {
+            self.want = self.cfg.retry;
+            self.auto = false;
             self.speed.clear();
             self.last = None;
             self.latency = None;
             self.ticks = 0;
             self.sample = Default::default();
-            self.timer(T_TICK, 1000);
+            if self.visible() { self.timer(T_TICK, 1000); }
         } else { self.stop(T_TICK); }
+        self.tell(old);
         self.tray(true);
-        if !self.visible() {
-            match &self.view {
-                View::Connected => self.balloon("Connected", &self.status.address.clone()),
-                View::Failed(t, d) => { let (t, d) = (t.to_string(), d.clone()); self.balloon(&t, &d) }
-                _ => {}
-            }
-        }
+        #[cfg(feature = "demo")]
+        self.note(format!("ICON {}", if self.view == View::Connected { "connected" } else if self.outage || matches!(self.view, View::Failed(..)) { "problem" } else { "plain" }));
         self.redraw();
+    }
+
+    // ---- notifications ----
+    fn tell(&mut self, old: View) {
+        match self.view.clone() {
+            // Whoever heard of the problem also hears that it is over
+            View::Connected => { let t = self.told; self.toast(if self.lost { "Connected again" } else { "Connected" }, &self.status.host.clone(), t); }
+            View::Failed(t, d) => self.toast(t, &d, true),
+            View::Disconnected if matches!(old, View::Connected | View::Disconnecting) => self.toast("Disconnected", "The VPN is off.", old == View::Connected),
+            View::Disconnected => {}
+            View::Waiting if !self.outage => {
+                self.outage = true;
+                self.lost = old == View::Connected;
+                // At startup the network often needs a moment, and Silent mode leaves out what mends itself
+                if self.lost && !self.cfg.silent { self.warn(); } else { self.timer(T_WARN, 30000); }
+                return;
+            }
+            _ => return,
+        }
+        self.stop(T_WARN);
+        (self.outage, self.lost, self.told) = (false, false, false);
+    }
+    fn warn(&mut self) {
+        self.stop(T_WARN);
+        if !self.outage || self.told { return; }
+        self.told = true;
+        let why = if self.online { self.why.clone() } else { "There is no network.".into() };
+        self.toast(if self.lost { "VPN connection lost" } else { "VPN not connected yet" }, &format!("{why} The app keeps trying to connect."), true);
+    }
+    /// Nothing is shown while the app itself is in front, because it says the same.
+    fn toast(&mut self, title: &str, text: &str, problem: bool) {
+        if self.quitting || self.cfg.silent && !problem || self.visible() && unsafe { GetForegroundWindow() } == self.h { return; }
+        #[cfg(feature = "demo")]
+        self.note(format!("TOAST {title} | {text}"));
+        #[cfg(feature = "demo")]
+        if std::env::var_os("VPN_CONNECT_TOAST").is_none() { return; }
+        if !self.balloon(title, text, problem && !matches!(self.view, View::Connected)) { self.note("Windows did not take the notification"); }
     }
     fn fail(&mut self, t: &'static str, d: impl Into<String>) {
         let d = d.into();
         self.close_browser();
         self.note(format!("{t}: {d}"));
+        if self.want && !self.quitting && !matches!(t, "Sign-in refused" | "Sign-in needed") { return self.again(d); }
+        self.want = false;
+        self.auto = false;
         self.page = Page::Connect;
         self.go(View::Failed(t, d));
+    }
+
+    // ---- staying connected ----
+    /// Plans the next automatic attempt: soon at first, then every minute, later every five.
+    fn again(&mut self, why: String) {
+        // A connection that broke right away counts as a failed attempt, or this would never slow down
+        if self.view == View::Connected && now().saturating_sub(self.status.since) > 60 { self.tries = 0; }
+        let secs = match self.tries { 0 => 1, 1 => 5, 2 => 10, 3 => 20, 4 => 30, 5..=15 => 60, _ => 300 };
+        self.tries += 1;
+        self.why = why;
+        self.wait(if self.online { secs } else { 30 });
+    }
+    fn wait(&mut self, secs: u64) {
+        self.next = Some(Instant::now() + Duration::from_secs(secs));
+        self.go(View::Waiting);
+        self.retry();
+    }
+    fn retry(&mut self) {
+        let Some(t) = self.next.filter(|_| self.view == View::Waiting) else { return self.stop(T_RETRY) };
+        let left = t.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            self.auto = true;
+            return self.begin();
+        }
+        // The countdown only runs while someone can see it
+        self.timer(T_RETRY, if self.visible() { left.as_millis().min(1000) } else { left.as_millis() } as u32 + 10);
+        self.redraw();
+    }
+    /// The person does not want to wait for the countdown.
+    fn hurry(&mut self) {
+        if self.view != View::Waiting || self.next.is_none() { return; }
+        self.tries = 0;
+        self.next = Some(Instant::now());
+        self.retry();
+    }
+    fn network(&mut self) {
+        let was = std::mem::replace(&mut self.online, net::online());
+        if was != self.online { self.note(if self.online { "Network is back" } else { "No network" }); }
+        if self.view != View::Waiting || self.link.is_some() { return; }
+        // A new network needs a moment before names resolve
+        if self.online && !was { self.tries = 0; self.wait(2); }
+        self.redraw();
+    }
+    fn wake(&mut self) {
+        self.note("PC woke up");
+        self.online = net::online();
+        if self.view == View::Waiting && self.link.is_none() { self.tries = 0; self.wait(3); }
     }
 
     // ---- connecting ----
     fn connect(&mut self) {
         if !matches!(self.view, View::Disconnected | View::Failed(..)) { return; }
-        if self.cfg.servers.is_empty() { self.page = Page::Servers; self.click(Id::Add); return self.show(); }
-        self.gen += 1;
+        self.want = false;
+        self.auto = false;
+        self.tries = 0;
         self.page = Page::Connect;
         self.scroll = 0.0;
+        self.begin();
+    }
+    fn begin(&mut self) {
+        if self.cfg.servers.is_empty() { self.page = Page::Servers; self.click(Id::Add); return self.show(); }
+        self.gen += 1;
         let s = self.cfg.server().clone();
         self.go(View::Checking);
         flow::begin(self.gen, s.host, s.path, Some(s.pin).filter(|p| proto::valid_pin(p)));
@@ -209,7 +351,7 @@ impl App {
                 self.go(View::Checking);
                 self.layout_child();
                 let pin = self.pin_for(&r.host);
-                self.browser = Some(Browser::open(self.child, self.gen, r.host, r.start, pin));
+                self.browser = Some(Browser::open(self.child, self.cfg.server().id(), self.gen, r.host, r.start, pin));
                 self.timer(T_REVEAL, 15000);
             }
         }
@@ -218,10 +360,12 @@ impl App {
     fn reveal(&mut self) {
         self.stop(T_REVEAL);
         if self.view != View::Checking || self.browser.is_none() { return; }
+        // Nobody asked for a window just now: say so in the tray instead of opening one
+        if self.auto && !self.visible() { return self.fail("Sign-in needed", "Microsoft asks you to sign in again before the VPN can connect."); }
         self.note("Sign-in needs you, window expanded");
         self.page = Page::Connect;
         self.go(View::Signin);
-        self.show();
+        if !self.auto { self.show(); }
         self.panel(true);
     }
     fn close_browser(&mut self) {
@@ -242,7 +386,7 @@ impl App {
                 self.note(format!("{} [redacted]", if a.portal_cookie { "portal-userauthcookie" } else { "prelogin-cookie" }));
                 let embedded = self.browser.is_some();
                 self.close_browser();
-                if embedded { self.remember(); }
+                if embedded { self.remember(&a.user); }
                 if self.stage == Stage::Portal {
                     self.go(View::Checking);
                     flow::portal(self.gen, gw.clone(), a, self.pin_for(&gw));
@@ -253,9 +397,12 @@ impl App {
             }
         }
     }
-    fn remember(&mut self) {
-        if self.cfg.keep { if !self.cfg.known { self.cfg.known = true; self.cfg.save(); } }
-        else { browser::forget(); }
+    fn remember(&mut self, user: &str) {
+        let id = self.cfg.server().id();
+        let i = self.cfg.selected;
+        if let Some(a) = self.cfg.servers.get_mut(i).and_then(|s| s.accounts.get_mut(s.account)) { a.user = user.into(); }
+        if self.cfg.keep { self.cfg.set_known(id, true); } else { browser::forget(id); }
+        self.cfg.save();
     }
     fn tunnel(&mut self, host: String, user: String, secret: String, kind: Secret) {
         self.status = Status { host: host.clone(), user: user.clone(), ..Default::default() };
@@ -265,9 +412,12 @@ impl App {
     }
     fn send_stop(&self) { if let Some(p) = &self.link { let _ = p.send(&Request::Disconnect); } }
     fn disconnect(&mut self) {
+        self.want = false;
+        self.auto = false;
         match self.view {
+            View::Waiting if self.link.is_none() => { self.note("Stopped trying"); self.go(View::Disconnected); }
             View::Checking | View::Signin => { self.gen += 1; self.note("Cancelled"); self.close_browser(); self.go(View::Disconnected); }
-            View::Connecting(_) | View::Connected => { self.go(View::Disconnecting); self.send_stop(); }
+            View::Connecting(_) | View::Connected | View::Waiting => { self.go(View::Disconnecting); self.send_stop(); }
             _ => {}
         }
     }
@@ -279,6 +429,7 @@ impl App {
             // Cancel was pressed before the service had started: repeat it now
             Phase::Connecting | Phase::Connected if stopping => self.send_stop(),
             Phase::Connecting => self.go(View::Connecting(s.step)),
+            Phase::Connected if s.retrying => { self.why = "The network was interrupted.".into(); self.go(View::Waiting); }
             Phase::Connected => { self.go(View::Connected); self.redraw(); }
             Phase::Disconnecting => self.go(View::Disconnecting),
             Phase::Idle => {
@@ -288,7 +439,7 @@ impl App {
                     None => self.go(View::Disconnected),
                     Some(Failure::Refused) => self.fail("Sign-in refused", "Microsoft accepted your sign-in, but the gateway did not. Sign in again to get a new one-time pass."),
                     Some(Failure::Certificate(p)) => self.fail("Certificate not trusted", if p.is_empty() { "The gateway's certificate is not trusted.".into() } else { format!("The gateway presented {p}. Add it under Servers only if your IT team confirms it.") }),
-                    Some(Failure::Dropped(t)) => self.fail("Connection lost", t),
+                    Some(Failure::Dropped(t)) => self.fail("Connection lost", plain(t)),
                     Some(Failure::Other(t)) => self.fail("Could not connect", t),
                 }
                 if self.quitting { self.end(); }
@@ -328,7 +479,7 @@ impl App {
                 self.update = match r {
                     Ok(Some(r)) => {
                         self.note(format!("Version {} is available", r.version));
-                        if !self.visible() { self.balloon("Update available", &format!("VPN Connect {} can be installed from Settings.", r.version)); }
+                        self.toast("Update available", &format!("VPN Connect {} can be installed from Settings.", r.version), false);
                         update::State::Available(r)
                     }
                     Ok(None) => update::State::Latest,
@@ -348,16 +499,17 @@ impl App {
             }
             Msg::LinkUp(p) => { self.link = Some(p); }
             Msg::LinkDown(e) => {
-                self.link = None;
-                if matches!(self.view, View::Connecting(_) | View::Connected | View::Disconnecting) {
+                let had = self.link.take().is_some();
+                if matches!(self.view, View::Connecting(_) | View::Connected | View::Disconnecting) || had && self.view == View::Waiting {
                     match e { Some(e) => self.fail("Could not connect", e), None => self.fail("Connection lost", "The background service stopped.") }
                     if self.quitting { self.end(); }
                 }
             }
             Msg::Service(e) => self.service(e),
             Msg::Latency(l) => { self.latency = Some(l); self.redraw(); }
-            Msg::Forgotten(ok) => {
-                self.cfg.known = !ok;
+            Msg::Network => self.network(),
+            Msg::Forgotten(id, ok) => {
+                self.cfg.set_known(id, !ok);
                 self.cfg.save();
                 self.note(if ok { "Saved Microsoft sign-in deleted" } else { "The saved Microsoft sign-in could not be deleted, its files are in use" });
                 self.redraw();
@@ -379,28 +531,42 @@ impl App {
         g.load_logo(&self.cfg.server().host);
         self.gfx = Some(g);
     }
-    fn paint(&mut self, dc: HDC) {
+    fn paint(&mut self, dc: HDC, parts: &[RECT]) {
+        #[cfg(feature = "demo")]
+        let t0 = Instant::now();
         if self.gfx.is_none() { self.build(); }
-        let mut rc = RECT::default();
-        unsafe { let _ = GetClientRect(self.h, &mut rc); }
+        if self.drawn != self.page { self.drawn = self.page; self.turned = Instant::now(); self.redraw(); return; }
         let (w, h) = self.size();
         let Some(g) = &self.gfx else { return };
-        let mut p = P { g, a: self, hits: vec![], w, h, max_scroll: 0.0 };
-        let ok = g.frame(dc, rc.right.max(1), rc.bottom.max(1), |_| p.all());
-        let (hits, max) = (p.hits, p.max_scroll);
+        if parts.is_empty() { return; }
+        // While the sign-in panel is out, the glass on the left stays exactly as it was
+        let glow = if self.split() && self.before.right > 0 { self.base_w } else { w };
+        self.motion.begin();
+        let mut p = P { g, a: self, hits: vec![], w, h, max_scroll: 0.0, live: R::default() };
+        let mut ok = Ok(());
+        for c in parts {
+            p.hits.clear();
+            ok = ok.and(g.frame(dc, (c.left, c.top, c.right - c.left, c.bottom - c.top), (w, h), glow, TINT, |_| p.all()));
+        }
+        let (hits, max, live) = (p.hits, p.max_scroll, p.live);
+        self.motion.end();
         self.hits = hits;
         self.max_scroll = max;
+        self.live = live;
         // The page got shorter, or was asked to jump to its end
         if self.scroll > max { self.scroll = max; self.redraw(); }
         // A lost drawing surface is rebuilt on the next frame
         if ok.is_err() { self.gfx = None; }
+        #[cfg(feature = "demo")]
+        perf(t0, parts);
     }
     fn show(&mut self) {
         unsafe {
             let _ = ShowWindow(self.h, if IsIconic(self.h).as_bool() { SW_RESTORE } else { SW_SHOW });
             let _ = SetForegroundWindow(self.h);
         }
-        if self.view == View::Connected { self.tick(); }
+        if self.view == View::Connected { self.timer(T_TICK, 1000); self.tick(); }
+        if self.view == View::Waiting { self.retry(); }
         self.redraw();
     }
     fn hide(&mut self) {
@@ -410,13 +576,18 @@ impl App {
     /// Drops the drawing objects and hands unused memory back while nobody is looking.
     fn slim(&mut self) {
         self.gfx = None;
+        self.motion.clear();
+        self.stop(T_TICK);
+        self.speed.clear();
+        self.last = None;
         if self.browser.is_none() { unsafe { let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); } }
     }
     fn end(&mut self) { config::release_links(); self.tray(false); unsafe { let _ = DestroyWindow(self.h); } }
     fn quit(&mut self) {
         self.quitting = true;
         match self.view {
-            View::Connecting(_) | View::Connected => { self.disconnect(); self.timer(T_QUIT, 25000); }
+            View::Waiting if self.link.is_none() => self.end(),
+            View::Connecting(_) | View::Connected | View::Waiting => { self.disconnect(); self.timer(T_QUIT, 25000); }
             View::Disconnecting => self.timer(T_QUIT, 25000),
             _ => { self.browser = None; self.end() }
         }
@@ -448,31 +619,41 @@ impl App {
             RECT { left, right: left + w, ..now }
         } else { now };
         MIN_W.set(MIN.0);
-        let mut smooth = BOOL(1);
-        unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut smooth as *mut _ as _), Default::default()); }
-        let still = to == from || !smooth.as_bool() || !self.visible();
-        self.anim = Some(Anim { from, to, t0: Instant::now() - if still { Duration::from_secs(1) } else { Duration::ZERO }, open });
-        self.timer(T_ANIM, 10);
-        self.animate();
+        let still = to == from || !self.motion.allowed() || !self.visible();
+        self.anim = Some(Anim { from, to, last: None, at: if still { 1.0 } else { 0.0 }, open });
+        if still { self.animate(); } else if let Some(g) = &self.gfx { g.reserve((to.right - to.left).max(from.right - from.left), to.bottom - to.top); }
+    }
+    /// Windows can turn animation effects off for everyone.
+    fn taste(&self) {
+        let mut on = BOOL(1);
+        unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), Default::default()); }
+        self.motion.allow(on.as_bool());
     }
     fn animate(&mut self) {
-        let Some(a) = &self.anim else { return self.stop(T_ANIM) };
-        let t = (a.t0.elapsed().as_secs_f32() / 0.3).min(1.0);
-        let e = ease(t);
+        let was = self.size().0;
+        let Some(a) = &mut self.anim else { return };
+        // A late frame makes it a little longer instead of making it leap
+        let n = Instant::now();
+        if let Some(l) = a.last.replace(n) { a.at = (a.at + (n - l).as_secs_f32().min(0.02) / 0.4).min(1.0); }
+        let t = a.at;
+        let e = glide(t);
         let mix = |a: i32, b: i32| a + ((b - a) as f32 * e).round() as i32;
         let (l, r, open) = (mix(a.from.left, a.to.left), mix(a.from.right, a.to.right), a.open);
         if a.from != a.to { unsafe { let _ = SetWindowPos(self.h, None, l, a.to.top, r - l, a.to.bottom - a.to.top, SWP_NOZORDER | SWP_NOACTIVATE); } }
         if t >= 1.0 {
             self.anim = None;
-            self.stop(T_ANIM);
             if open && self.browser.is_some() {
                 MIN_W.set(self.base_w + 380.0);
                 self.layout_child();
                 unsafe { let _ = ShowWindow(self.child, SW_SHOWNA); }
                 if let Some(b) = &self.browser { b.show(); }
             } else { self.before = RECT::default(); }
+            return self.redraw();
         }
-        self.redraw();
+        // Everything but the moving edge, with the window buttons on it, is already there
+        let now = self.size();
+        let x = was.min(now.0) - 132.0;
+        self.redraw_part(gfx::r(x, 0.0, now.0 - x, now.1));
     }
     fn layout_child(&self) {
         let k = self.k();
@@ -492,18 +673,21 @@ impl App {
     }
     fn tick(&mut self) {
         if self.view != View::Connected || !self.visible() { self.last = None; self.speed.clear(); return; }
-        if let Some(s) = stats::sample(&self.status.address) {
+        // DNS and routes hardly ever change and only the Stats page shows them
+        let full = self.page == Page::Stats && self.ticks % 5 == 0;
+        if let Some(s) = stats::sample(&self.status.address, &self.sample, full) {
             if let Some((t, rx, tx)) = self.last {
                 let f = 8e-6 / t.elapsed().as_secs_f32().max(0.05);
                 self.speed.push_back((s.rx.saturating_sub(rx) as f32 * f, s.tx.saturating_sub(tx) as f32 * f));
                 if self.speed.len() > 60 { self.speed.pop_front(); }
+                self.moved = Instant::now();
             }
             self.last = Some((Instant::now(), s.rx, s.tx));
-            if self.page == Page::Stats && self.ticks % 5 == 0 { if let Some(d) = s.dns { std::thread::spawn(move || post(Msg::Latency(stats::ping(d)))); } }
+            if full { if let Some(d) = s.dns { std::thread::spawn(move || post(Msg::Latency(stats::ping(d)))); } }
             self.ticks = self.ticks.wrapping_add(1);
             self.sample = s;
         }
-        if matches!(self.page, Page::Connect | Page::Stats) { self.redraw(); }
+        match self.page { Page::Connect => self.redraw_part(self.live), Page::Stats => self.redraw(), _ => {} }
     }
 
     fn tray(&mut self, on: bool) {
@@ -513,8 +697,8 @@ impl App {
             if !on { let _ = Shell_NotifyIconW(NIM_DELETE, &n); self.tray_on = None; return; }
             n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
             n.uCallbackMessage = WM_TRAY;
-            n.hIcon = icon(if lit { 2 } else { 1 }, GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(self.h)));
-            let tip = match &self.view { View::Connected => format!("VPN Connect: connected to {}", self.status.host), View::Failed(t, _) => format!("VPN Connect: {}", t.to_lowercase()), View::Disconnected => "VPN Connect: disconnected".into(), _ => "VPN Connect: working".into() };
+            n.hIcon = icon(if lit { 2 } else if self.outage || matches!(self.view, View::Failed(..)) { 3 } else { 1 }, GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(self.h)));
+            let tip = match &self.view { View::Connected => format!("VPN Connect: connected to {}", self.status.host), View::Failed(t, _) => format!("VPN Connect: {}", t.to_lowercase()), View::Disconnected => "VPN Connect: disconnected".into(), View::Waiting => "VPN Connect: reconnecting".into(), _ => "VPN Connect: working".into() };
             for (d, s) in n.szTip.iter_mut().take(127).zip(tip.encode_utf16()) { *d = s; }
             if self.tray_on.is_none() || !Shell_NotifyIconW(NIM_MODIFY, &n).as_bool() { let _ = Shell_NotifyIconW(NIM_ADD, &n); }
             let _ = DestroyIcon(n.hIcon);
@@ -522,12 +706,13 @@ impl App {
         }
     }
     fn nid(&self) -> NOTIFYICONDATAW { NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.h, uID: 1, ..Default::default() } }
-    fn balloon(&self, t: &str, d: &str) {
+    fn balloon(&self, t: &str, d: &str, warn: bool) -> bool {
         let mut n = self.nid();
         n.uFlags = NIF_INFO;
+        n.dwInfoFlags = if warn { NIIF_WARNING } else { NIIF_NONE | NIIF_NOSOUND };
         for (o, s) in n.szInfoTitle.iter_mut().take(63).zip(t.encode_utf16()) { *o = s; }
         for (o, s) in n.szInfo.iter_mut().take(255).zip(d.encode_utf16()) { *o = s; }
-        unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &n); }
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &n).as_bool() }
     }
 
     // ---- input ----
@@ -566,18 +751,36 @@ impl App {
             Id::Nav(p) => { self.page = p; self.scroll = 0.0; self.chart_x = None; if p == Page::Stats { self.ticks = 0; } }
             Id::Pick => { self.page = Page::Servers; self.scroll = 0.0; }
             Id::Primary => match self.view { View::Disconnected | View::Failed(..) => self.connect(), _ => self.disconnect() },
+            Id::Now => self.hurry(),
             Id::External => self.external(),
             Id::UsePaste => { let t = self.paste.value(); self.callback(&t); }
             Id::Server(i) => self.select(i),
-            Id::Remove => { let i = self.cfg.selected; if i < self.cfg.servers.len() { let _ = std::fs::remove_file(config::logo_file(&self.cfg.servers[i].host)); self.cfg.servers.remove(i); self.select(0); } }
+            Id::Remove => { let i = self.cfg.selected; if i < self.cfg.servers.len() {
+                let _ = std::fs::remove_file(config::logo_file(&self.cfg.servers[i].host));
+                let s = self.cfg.servers.remove(i);
+                self.select(0);
+                for a in s.accounts.iter().filter(|a| a.id != 0) { browser::forget(a.id); }
+            } }
             Id::PathSel(p) => { let i = self.cfg.selected; self.cfg.servers[i].path = p; self.cfg.save(); }
+            Id::Account(n) => { let i = self.cfg.selected; self.cfg.servers[i].account = n; self.cfg.save(); if let View::Failed(..) = self.view { self.go(View::Disconnected); } }
+            Id::AddAccount => { let (i, id) = (self.cfg.selected, self.cfg.new_id()); let s = &mut self.cfg.servers[i]; s.accounts.push(config::Account { id, ..Default::default() }); s.account = s.accounts.len() - 1; self.cfg.save(); }
+            Id::DropAccount(n) => {
+                let i = self.cfg.selected;
+                let s = &mut self.cfg.servers[i];
+                if s.accounts.len() < 2 || n >= s.accounts.len() { return; }
+                let a = s.accounts.remove(n);
+                if s.account >= n { s.account = s.account.saturating_sub(1); }
+                self.cfg.save();
+                // The shared sign-in stays while another server uses it
+                if !self.cfg.servers.iter().flat_map(|s| &s.accounts).any(|b| b.id == a.id) { browser::forget(a.id); }
+            }
             Id::Add => { self.adding = true; self.draft_bad = false; self.draft.set(""); self.focus = Some(Id::Draft); self.scroll = 1e5; }
             Id::Save => {
                 let t = self.draft.value();
                 let h = t.trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or("").to_lowercase();
                 if !proto::valid_host(&h) { self.draft_bad = true; }
                 else {
-                    let i = self.cfg.servers.iter().position(|s| s.host == h).unwrap_or_else(|| { self.cfg.servers.push(config::Server { host: h, ..Default::default() }); self.cfg.servers.len() - 1 });
+                    let i = self.cfg.servers.iter().position(|s| s.host == h).unwrap_or_else(|| { self.cfg.servers.push(config::Server::new(h)); self.cfg.servers.len() - 1 });
                     self.adding = false;
                     self.focus = None;
                     self.select(i);
@@ -585,16 +788,16 @@ impl App {
                 }
             }
             Id::Toggle(n) => {
-                match n { 0 => self.cfg.keep ^= true, 2 => self.cfg.updates ^= true, _ => { self.cfg.boot ^= true; config::set_boot(self.cfg.boot) } }
+                match n { 0 => self.cfg.keep ^= true, 1 => { self.cfg.boot ^= true; config::set_boot(self.cfg.boot) } 2 => self.cfg.auto ^= true, 3 => { self.cfg.retry ^= true; if self.view == View::Connected { self.want = self.cfg.retry; } } 4 => self.cfg.updates ^= true, _ => self.cfg.silent ^= true }
                 self.cfg.save();
-                if n == 0 && !self.cfg.keep && self.cfg.known && self.browser.is_none() { browser::forget(); }
+                if n == 0 && !self.cfg.keep && self.browser.is_none() { for id in self.cfg.saved() { browser::forget(id); } }
             }
             Id::Update => match self.update.clone() {
                 update::State::Available(r) => { self.update = update::State::Downloading(r.version.clone()); self.note(format!("Downloading version {}", r.version)); update::install(r, self.h.0 as isize) }
                 update::State::Checking | update::State::Downloading(_) | update::State::Approve => {}
                 _ => { self.update = update::State::Checking; update::check(true) }
             },
-            Id::Forget => if self.browser.is_none() { browser::forget() },
+            Id::Forget => if self.browser.is_none() { for id in self.cfg.saved() { browser::forget(id); } },
             // Both leave the app in the tray. Only its menu there quits.
             Id::Min | Id::Close => self.hide(),
             Id::Max => unsafe { let _ = ShowWindow(self.h, if IsZoomed(self.h).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }); },
@@ -640,13 +843,31 @@ impl App {
     }
 }
 
+/// openconnect's last words in terms a person can use. The log keeps the original.
+fn plain(t: String) -> String {
+    let has = |l: &[&str]| l.iter().any(|x| t.contains(x));
+    if t.is_empty() || has(&["GPST connect failed", "Reconnect failed", "ead peer", "Failed to reconnect", "Failed to connect", "remaining timeout"]) { "The network was interrupted.".into() }
+    else if has(&["ookie", "session expired"]) { "The VPN session had expired.".into() }
+    else if has(&["erminated by server", "terminated connection"]) { "The server ended the session.".into() }
+    else { t }
+}
+/// Asks Windows for a fast processor core while something moves, and gives that up right after.
+fn hurry(on: bool) {
+    unsafe {
+        let t = GetCurrentThread();
+        let p = THREAD_POWER_THROTTLING_STATE { Version: 1, ControlMask: if on { THREAD_POWER_THROTTLING_EXECUTION_SPEED } else { 0 }, StateMask: 0 };
+        let _ = SetThreadInformation(t, ThreadPowerThrottling, &p as *const _ as _, size_of::<THREAD_POWER_THROTTLING_STATE>() as u32);
+        let _ = SetThreadPriority(t, if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL });
+    }
+}
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
-/// The design's easing curve, cubic-bezier(.2, 0, 0, 1)
-fn ease(x: f32) -> f32 {
-    let (mut a, mut b) = (0f32, 1f32);
-    for _ in 0..16 { let t = (a + b) / 2.0; let u = 1.0 - t; if 3.0 * u * u * t * 0.2 + t * t * t < x { a = t } else { b = t } }
-    let t = (a + b) / 2.0;
-    3.0 * (1.0 - t) * t * t + t * t * t
+#[cfg(feature = "demo")]
+fn perf(t0: Instant, c: &[RECT]) {
+    use std::io::Write;
+    static T: std::sync::OnceLock<Option<(Instant, std::sync::Mutex<std::fs::File>)>> = std::sync::OnceLock::new();
+    if let Some((z, f)) = T.get_or_init(|| std::env::var_os("VPN_CONNECT_PERF").and_then(|p| std::fs::File::create(p).ok()).map(|f| (t0, std::sync::Mutex::new(f)))) {
+        let _ = writeln!(f.lock().unwrap(), "{:.2} {:.2} {} {} {}", z.elapsed().as_secs_f64() * 1e3, t0.elapsed().as_secs_f64() * 1e3, c.iter().map(|c| c.right).max().unwrap_or(0), c.iter().map(|c| c.bottom).max().unwrap_or(0), c.iter().map(|c| (c.right - c.left) * (c.bottom - c.top)).sum::<i32>());
+    }
 }
 fn icon(id: u16, px: i32) -> HICON {
     unsafe { LoadImageW(Some(GetModuleHandleW(None).unwrap_or_default().into()), PCWSTR(id as usize as *const u16), IMAGE_ICON, px, px, LR_DEFAULTCOLOR).map(|h| HICON(h.0)).unwrap_or_default() }
@@ -667,10 +888,11 @@ fn serve_once(page: String) -> Option<String> {
 fn xy(l: LPARAM) -> (i32, i32) { (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32) }
 
 fn tray_menu() {
-    let Some((v, owner)) = with(|a| (a.view.clone(), a.menu)) else { return };
+    let Some((v, owner, waits)) = with(|a| (a.view.clone(), a.menu, a.view == View::Waiting && a.next.is_some())) else { return };
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(m, MF_STRING, 1, w!("Open"));
+        if waits { let _ = AppendMenuW(m, MF_STRING, 5, w!("Try again now")); }
         let (id, t) = match v { View::Disconnected | View::Failed(..) => (2, w!("Connect")), View::Disconnecting => (0, w!("Disconnecting")), View::Connected => (3, w!("Disconnect")), _ => (3, w!("Cancel")) };
         let _ = AppendMenuW(m, if id == 0 { MF_STRING | MF_GRAYED } else { MF_STRING }, id, t);
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
@@ -682,12 +904,44 @@ fn tray_menu() {
         // part, so the app itself does not come to the front.
         let _ = SetForegroundWindow(owner);
         // No state is borrowed here: the menu runs its own message loop
+        let h = HWND(WND.load(SeqCst) as _);
+        SetTimer(Some(h), T_ANIM, 15, None);
         let c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, owner, None).0;
+        let _ = KillTimer(Some(h), T_ANIM);
         let _ = DestroyMenu(m);
-        with(|a| match c { 1 => a.show(), 2 => a.connect(), 3 => a.disconnect(), 4 => a.quit(), _ => {} });
+        with(|a| match c { 1 => a.show(), 2 => a.connect(), 3 => a.disconnect(), 4 => a.quit(), 5 => a.hurry(), _ => {} });
     }
 }
 
+/// The separate parts of the window that need drawing. Windows cuts them into bands, so bands that nearly
+/// fill the box around them are drawn as that box: every part has a cost of its own.
+fn parts(h: HWND) -> Vec<RECT> {
+    unsafe {
+        let g = CreateRectRgn(0, 0, 0, 0);
+        GetUpdateRgn(h, g, false);
+        let mut b = [0u64; 40];
+        let mut all = RECT::default();
+        GetRgnBox(g, &mut all);
+        let mut v = vec![all];
+        if GetRegionData(g, size_of_val(&b) as u32, Some(b.as_mut_ptr() as _)) > 0 {
+            let d = &*(b.as_ptr() as *const RGNDATA);
+            v = std::slice::from_raw_parts(d.Buffer.as_ptr() as *const RECT, d.rdh.nCount as usize).to_vec();
+        }
+        let _ = DeleteObject(g.into());
+        v.retain(|r| r.right > r.left && r.bottom > r.top);
+        let area = |r: &RECT| (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
+        let join = |a: &RECT, b: &RECT| RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) };
+        let mut i = 0;
+        while i < v.len() {
+            // Worth it when the box adds less than a tenth of a megapixel, which takes less time than another part
+            match (i + 1..v.len()).find(|&k| area(&join(&v[i], &v[k])) - area(&v[i]) - area(&v[k]) < 90_000) {
+                Some(k) => { let o = v.swap_remove(k); v[i] = join(&v[i], &o); i = 0; }
+                None => i += 1,
+            }
+        }
+        v
+    }
+}
 extern "system" fn child_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { unsafe { DefWindowProcW(h, m, w, l) } }
 
 extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -740,14 +994,15 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
+                let parts = parts(h);
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(h, &mut ps);
-                let done = with(|a| a.paint(dc)).is_some();
+                let done = with(|a| a.paint(dc, &parts)).is_some();
                 let _ = EndPaint(h, &ps);
                 if !done { let _ = InvalidateRect(Some(h), None, false); }
                 zero
             }
-            WM_SIZE => { with(|a| { if a.open && a.anim.is_none() { a.layout_child(); } a.redraw(); }); zero }
+            WM_SIZE => { with(|a| if a.anim.is_none() { if a.open { a.layout_child(); } a.redraw(); }); zero }
             WM_DPICHANGED => {
                 let r = &*(l.0 as *const RECT);
                 let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -797,8 +1052,13 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             WM_MOUSEWHEEL => { with(|a| a.wheel((w.0 >> 16) as i16 as f32 / 120.0 * 60.0)); zero }
             WM_KEYDOWN => { with(|a| a.key(VIRTUAL_KEY(w.0 as u16))); zero }
             WM_CHAR => { if let Some(c) = char::from_u32(w.0 as u32) { with(|a| { if edit::ctrl() && !c.is_alphanumeric() { return; } if !c.is_control() { if let Some(e) = a.field() { e.char(c); a.edited(); } } }); } zero }
+            // While a window is dragged or a menu is open, Windows runs its own loop and ours stands still
+            WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => { SetTimer(Some(h), T_ANIM, 15, None); zero }
+            WM_EXITSIZEMOVE | WM_EXITMENULOOP => { let _ = KillTimer(Some(h), T_ANIM); zero }
+            WM_TIMER if w.0 == T_ANIM => { if with(|a| { let m = a.moving(); if m { a.step(); } m }) == Some(true) { let _ = UpdateWindow(h); } zero }
+            WM_SETTINGCHANGE => { with(|a| a.taste()); DefWindowProcW(h, m, w, l) }
             WM_TIMER => {
-                with(|a| match w.0 { T_REVEAL => a.reveal(), T_ANIM => a.animate(), T_TICK => a.tick(), T_QUIT => a.end(), T_UPDATE => a.daily(), _ => {} });
+                with(|a| match w.0 { T_REVEAL => a.reveal(), T_TICK => a.tick(), T_QUIT => a.end(), T_UPDATE => a.daily(), T_RETRY => a.retry(), T_WARN => a.warn(), _ => {} });
                 zero
             }
             WM_MSG => {
@@ -810,7 +1070,13 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 zero
             }
             WM_TRAY => {
-                match l.0 as u32 { WM_LBUTTONUP | WM_LBUTTONDBLCLK => { with(|a| a.show()); } WM_RBUTTONUP => tray_menu(), _ => {} }
+                match l.0 as u32 {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => { with(|a| a.show()); }
+                    // The notification itself was clicked
+                    NIN_BALLOONUSERCLICK => { with(|a| { a.show(); if matches!(a.view, View::Failed("Sign-in needed", _)) { a.connect(); } }); }
+                    WM_RBUTTONUP => tray_menu(),
+                    _ => {}
+                }
                 zero
             }
             WM_SHOW => { with(|a| a.show()); zero }
@@ -823,6 +1089,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 LRESULT(1)
             }
+            WM_POWERBROADCAST => { if w.0 as u32 == PBT_APMRESUMEAUTOMATIC { with(|a| a.wake()); } LRESULT(1) }
             WM_CLOSE => { with(|a| a.hide()); zero }
             // The taskbar button and Windows shortcuts minimise this way
             WM_SYSCOMMAND if w.0 & 0xfff0 == SC_MINIMIZE as usize => { with(|a| a.hide()); zero }
@@ -875,20 +1142,52 @@ fn main() -> Result<()> {
         let mut app = App {
             h, child, menu, gfx: None, page: Page::Connect, view: View::Disconnected, hover: None, down: None, focus: None, keys: false, scroll: 0.0, max_scroll: 0.0,
             paste: Edit { secret: true, ..Default::default() }, pin: Edit::default(), draft: Edit::default(), draft_bad: false, adding: false, external: false, page_host: String::new(),
-            base_w: MIN.0, open: false, before: RECT::default(), anim: None, hits: vec![], status: Status::default(), speed: VecDeque::new(), sample: Default::default(), last: None, latency: None, ticks: 0,
-            log: VecDeque::new(), chart_x: None, gen: 0, stage: Stage::Gateway, gateway: String::new(), start: None, browser: None, link: None, quitting: false, update: update::State::Unknown, tray_on: None, cfg,
+            base_w: MIN.0, open: false, before: RECT::default(), anim: None, hits: vec![], status: Status::default(), speed: VecDeque::new(), motion: Motion::new(), born: Instant::now(), turned: Instant::now(), headed: Instant::now(), said: Instant::now(), moved: Instant::now(), drawn: Page::Connect, live: R::default(), sample: Default::default(), last: None, latency: None, ticks: 0,
+            log: VecDeque::new(), chart_x: None, gen: 0, stage: Stage::Gateway, gateway: String::new(), start: None, browser: None, link: None, quitting: false, want: false, auto: false, tries: 0, outage: false, lost: false, told: false, online: true, why: String::new(), next: None, update: update::State::Unknown, tray_on: None, cfg,
         };
         let pin = app.cfg.server().pin.clone();
         app.pin.set(&pin);
         app.tray(true);
         update::tidy();
         app.timer(T_UPDATE, 8000);
+        app.online = net::watch();
+        if app.cfg.auto && !app.cfg.servers.is_empty() { app.want = true; app.why = "Connecting as it opened.".into(); app.wait(0); }
         #[cfg(feature = "demo")]
         demo(&mut app);
+        app.taste();
+        app.drawn = app.page;
+        for t in [&mut app.turned, &mut app.headed, &mut app.said, &mut app.moved] { *t = Instant::now() - Duration::from_secs(9); }
         APP.with(|a| *a.borrow_mut() = Some(app));
         if !args.iter().any(|a| a == "--tray") { let _ = ShowWindow(h, SW_SHOWNORMAL); } else { with(|a| a.slim()); }
         let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() { let _ = TranslateMessage(&m); DispatchMessageW(&m); }
+        let mut last = Instant::now();
+        let mut quick = false;
+        loop {
+            let moving = with(|a| a.moving()) == Some(true);
+            if moving != quick { quick = moving; hurry(quick); }
+            if !moving {
+                with(|a| if let Some(g) = &a.gfx { g.rest() });
+                if !GetMessageW(&mut m, None, 0, 0).as_bool() { break; }
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+                continue;
+            }
+            // Something moves: one frame per screen refresh. Painting waits for the step, so no frame is drawn twice.
+            let input = PEEK_MESSAGE_REMOVE_TYPE(PM_REMOVE.0 | PM_QS_INPUT.0 | PM_QS_POSTMESSAGE.0 | PM_QS_SENDMESSAGE.0);
+            while PeekMessageW(&mut m, None, 0, 0, input).as_bool() {
+                if m.message == WM_QUIT { break; }
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            if m.message == WM_QUIT { break; }
+            with(|a| a.step());
+            let _ = UpdateWindow(h);
+            let _ = UpdateWindow(child);
+            let _ = DwmFlush();
+            // With the screen off or locked that returns at once
+            if last.elapsed() < Duration::from_millis(2) { std::thread::sleep(Duration::from_millis(8)); }
+            last = Instant::now();
+        }
         APP.with(|a| *a.borrow_mut() = None);
         Ok(())
     }
@@ -898,9 +1197,9 @@ fn main() -> Result<()> {
 #[cfg(feature = "demo")]
 fn demo(a: &mut App) {
     let Ok(d) = std::env::var("VPN_CONNECT_DEMO") else { return };
-    if d != "first-run" && a.cfg.servers.is_empty() { a.cfg.servers.push(config::Server { host: "vpn.example.com".into(), ..Default::default() }); }
+    if d != "first-run" && a.cfg.servers.is_empty() { a.cfg.servers.push(config::Server::new("vpn.example.com".into())); }
     a.status = Status { host: a.cfg.server().host.clone(), user: "me@example.com".into(), address: "10.20.30.40".into(), since: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 754, transport: "ESP over UDP".into(), cipher: "AES-256-GCM".into(), ..Default::default() };
-    for l in ["POST /ssl-vpn/prelogin.esp: 200, SAML REDIRECT", "Sign-in needs you, window expanded", "Sign-in accepted, status 1", "prelogin-cookie [redacted]", "Browser closed, memory released", "POST /ssl-vpn/login.esp: 512, auth-failed"] { a.log.push_back((0, l.into())); }
+    for l in ["POST /ssl-vpn/prelogin.esp: 200, SAML REDIRECT", "Sign-in needs you, window expanded", "Sign-in accepted, status 1", "prelogin-cookie [redacted]", "Browser closed, memory released", "POST /ssl-vpn/login.esp: 512, auth-failed"] { a.log.push_back((Default::default(), l.into())); }
     match d.as_str() {
         "checking" => a.view = View::Checking,
         "connecting" => a.view = View::Connecting(1),
@@ -908,14 +1207,17 @@ fn demo(a: &mut App) {
         "refused" => a.view = View::Failed("Sign-in refused", "Microsoft accepted your sign-in, but the gateway did not. Sign in again to get a new one-time pass.".into()),
         "external" => { a.view = View::Signin; a.external = true; }
         "servers" => a.page = Page::Servers,
-        "servers2" => { a.page = Page::Servers; a.adding = true; a.draft_bad = true; a.draft.set("not a host"); a.cfg.servers.push(config::Server { host: "vpn.example.com".into(), ..Default::default() }); }
+        "servers2" => { a.page = Page::Servers; a.adding = true; a.draft_bad = true; a.draft.set("not a host"); a.cfg.servers.push(config::Server::new("vpn.example.com".into())); }
+        "accounts" => { a.page = Page::Servers; let s = &mut a.cfg.servers[0]; s.accounts = ["me@example.com", "admin@example.com", ""].iter().enumerate().map(|(i, u)| config::Account { id: i as u32, user: u.to_string(), known: true }).collect(); s.account = 1; }
+        "waiting" => { a.view = View::Waiting; a.why = "The server could not be reached.".into(); a.next = Some(Instant::now() + Duration::from_secs(20)); }
+        "offline" => { a.view = View::Waiting; a.online = false; a.next = Some(Instant::now() + Duration::from_secs(20)); }
         "log" => a.page = Page::Log,
         "settings" => { a.page = Page::Settings; a.cfg.known = true; }
         "stats" => {
             a.page = Page::Stats;
             a.view = View::Connected;
             for i in 0..60 { let t = i as f32; a.speed.push_back((22.0 + 14.0 * (t / 7.0).sin() + 6.0 * (t / 2.3).cos(), 5.0 + 3.0 * (t / 5.0).cos())); }
-            a.sample = stats::Sample { rx: 412_000_000, tx: 38_000_000, mtu: 1400, dns: Some([10, 20, 0, 53].into()), routes: "14 networks".into() };
+            a.sample = stats::Sample { rx: 412_000_000, tx: 38_000_000, mtu: 1400, dns: Some([10, 20, 0, 53].into()), routes: "14 networks".into(), ..Default::default() };
             a.latency = Some(Some(18));
         }
         _ => {}

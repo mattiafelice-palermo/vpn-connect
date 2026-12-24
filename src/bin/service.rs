@@ -43,6 +43,8 @@ fn connect(host: String, user: String, secret: String, kind: Secret, pin: Option
     let dir = &s().dir;
     let mut c = Command::new(dir.join("openconnect.exe"));
     c.args(["--protocol=gp", "--os=win", "--passwd-on-stdin", "--non-inter"])
+        // After a minute the app signs in again, which also helps when the one-time pass has expired
+        .arg("--reconnect-timeout=60")
         .arg(format!("--user={user}"))
         .arg(format!("--usergroup={}", kind.usergroup()))
         .arg(format!("--interface={ADAPTER}"))
@@ -100,6 +102,7 @@ fn lines(r: impl Read, is_err: bool) {
         };
         parse(&l);
         if l.contains("Using Wintun device") { confirm(); }
+        if ["GPST Dead Peer Detection", "Failed to reconnect", "remaining timeout"].iter().any(|x| l.contains(x)) { interrupted(); }
         log(clean);
     }
 }
@@ -133,11 +136,20 @@ fn confirm() {
         }
     });
 }
+/// openconnect lost the gateway and tries again, perhaps before the connection counts as up. The end of that is only visible in the script's output.
+fn interrupted() {
+    let mut start = false;
+    update(|t| if matches!(t.phase, Phase::Connecting | Phase::Connected) && !t.retrying { t.retrying = true; start = true; });
+    if start { thread::spawn(|| while s().status.lock().unwrap().retrying { thread::sleep(Duration::from_millis(300)); script_log(); }); }
+}
 /// Passes on what the routes and DNS script wrote, once.
 fn script_log() {
     let f = s().dir.join("run").join("vpnc.log");
     let Ok(b) = std::fs::read(&f) else { return };
-    if std::fs::remove_file(&f).is_ok() { for l in String::from_utf8_lossy(&b).lines().filter(|l| !l.trim().is_empty()) { log(redact(l.trim(), &[])); } }
+    if std::fs::remove_file(&f).is_ok() { for l in String::from_utf8_lossy(&b).lines().filter(|l| !l.trim().is_empty()) {
+        if l.contains("Connection restored") { update(|t| t.retrying = false); }
+        log(redact(l.trim(), &[]));
+    } }
 }
 fn script_running(parent: u32) -> bool {
     unsafe {
