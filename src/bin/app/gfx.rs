@@ -2,7 +2,7 @@
 use crate::config;
 use std::{cell::{Cell, RefCell}, collections::HashMap, path::Path};
 use vpn_core::wide;
-use windows::{core::*, Win32::{Foundation::*, Graphics::{Direct2D::{Common::*, *}, DirectWrite::*, Dxgi::Common::*, Gdi::*, Imaging::*}, System::Com::*}};
+use windows::{core::*, Win32::{Foundation::*, Graphics::{Direct2D::{Common::*, *}, DirectWrite::*, Dxgi::Common::*, Gdi::*, Imaging::*}, System::Com::*, UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA}}};
 use windows_numerics::{Matrix3x2, Vector2};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -116,6 +116,60 @@ impl Gfx {
             if self.dirty.get().w >= size.0 && self.dirty.get().h >= size.1 { self.texts.borrow_mut().retain(|_, v| v.1 == t); }
             ok
         }
+    }
+    /// Draws a whole window of its own shape: what is not drawn stays see-through. Place and size are in pixels.
+    pub fn layer(&self, win: HWND, (x, y, w, h): (i32, i32, i32, i32), f: impl FnOnce(&Gfx)) -> Result<()> {
+        unsafe {
+            let mut b = self.buf.borrow_mut();
+            if b.as_ref().is_none_or(|b| b.w != w || b.h != h) { *b = None; let dc = GetDC(None); let n = Buf::new(dc, w, h); ReleaseDC(None, dc); *b = Some(n?); }
+            let b = b.as_ref().unwrap();
+            let _ = GdiFlush();
+            std::ptr::write_bytes(b.bits, 0, (w * h) as usize);
+            self.at.set((0.0, 0.0));
+            self.dirty.set(r(0.0, 0.0, w as f32 / self.scale, h as f32 / self.scale));
+            self.tick.set(self.tick.get().wrapping_add(1));
+            self.rt.BindDC(b.dc, &RECT { left: 0, top: 0, right: w, bottom: h })?;
+            self.rt.BeginDraw();
+            self.enter(1.0, 0.0);
+            f(self);
+            self.enter(1.0, 0.0);
+            self.rt.EndDraw(None, None)?;
+            let t = self.tick.get();
+            self.texts.borrow_mut().retain(|_, v| v.1 == t);
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            UpdateLayeredWindow(win, None, Some(&POINT { x, y }), Some(&SIZE { cx: w, cy: h }), Some(b.dc), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA)
+        }
+    }
+    /// The last frame's pixels, for test pictures: width, height, then four bytes each.
+    #[cfg(feature = "demo")]
+    pub fn dump(&self, to: &Path) {
+        if std::env::var_os("VPN_CONNECT_DUMP").is_none() { return; }
+        if let Some(b) = &*self.buf.borrow() { unsafe {
+            let mut v = [b.w.to_le_bytes(), b.h.to_le_bytes()].concat();
+            v.extend_from_slice(std::slice::from_raw_parts(b.bits as *const u8, (b.w * b.h * 4) as usize));
+            let _ = std::fs::write(to, v);
+        } }
+    }
+    /// A raised card: soft shadow, slanted blue and, if wanted, the warm glow in its corner.
+    pub fn sheet(&self, b: R, rad: f32, top: u32, bottom: u32, sun: bool) {
+        for i in -5..15 { let k = 1.0 - (i + 5) as f32 / 20.0; self.ring(r(b.x - i as f32, b.y - i as f32 + 4.0, b.w + 2.0 * i as f32, b.h + 2.0 * i as f32), rad + i as f32, 2.0, C(0x04202F, 0.09 * k * k)); }
+        let stops = |v: &[(f32, u32, f32)]| {
+            let v: Vec<_> = v.iter().map(|(p, c, a)| { let f = |s: u32| (c >> s & 255) as f32 / 255.0; D2D1_GRADIENT_STOP { position: *p, color: D2D1_COLOR_F { r: f(16), g: f(8), b: f(0), a: *a } } }).collect();
+            unsafe { self.rt.CreateGradientStopCollection(&v, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) }
+        };
+        let look = D2D1_BRUSH_PROPERTIES { opacity: self.alpha.get(), transform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 } };
+        let shape = D2D1_ROUNDED_RECT { rect: b.d(), radiusX: rad, radiusY: rad };
+        let go = || -> Result<()> { unsafe {
+            let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: b.x + b.w * 0.45, Y: b.y }, endPoint: Vector2 { X: b.x + b.w * 0.55, Y: b.y + b.h } };
+            self.rt.FillRoundedRectangle(&shape, &self.rt.CreateLinearGradientBrush(&p, Some(&look), &stops(&[(0.0, top, 1.0), (1.0, bottom, 1.0)])?)?);
+            if sun {
+                let p = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: Vector2 { X: b.x + b.w * 0.88, Y: b.y }, gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 }, radiusX: 110.0, radiusY: 110.0 };
+                self.rt.FillRoundedRectangle(&shape, &self.rt.CreateRadialGradientBrush(&p, Some(&look), &stops(&[(0.0, 0xFFEBD3, 0.95), (1.0, 0xFFEBD3, 0.0)])?)?);
+            }
+            Ok(())
+        } };
+        let _ = go();
+        self.ring(b, rad, 1.0, white(0.45));
     }
     /// Gives the frame's memory back once nothing moves.
     pub fn rest(&self) { *self.buf.borrow_mut() = None; self.room.set((0, 0)); }

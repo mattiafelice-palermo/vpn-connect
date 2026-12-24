@@ -7,7 +7,7 @@ use std::{cell::{Cell, RefCell}, collections::HashMap, time::Instant};
 pub const ALL: R = r(0.0, 0.0, 1e5, 1e5);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub enum K { Hover, Press, On, Nav, Tile, TileInk, Head, Line, Solid, Bar, Logo, Split, Fill, Height, Scroll, Top }
+pub enum K { Hover, Press, On, Nav, Tile, TileInk, Head, Line, Solid, Bar, Logo, Split, Fill, Height, Scroll, Top, Tab, Ask, Drop }
 
 struct T { from: [f32; 4], to: [f32; 4], cur: [f32; 4], t0: Instant, seen: u32 }
 

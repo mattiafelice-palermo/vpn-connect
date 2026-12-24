@@ -28,12 +28,22 @@ impl Account {
 #[serde(rename_all = "kebab-case")]
 pub enum Limit { #[default] Always, Minutes, Attempts }
 
+/// What closing the window does
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum Close { #[default] Ask, Tray, Quit }
+
+/// A keyboard shortcut: Alt 1, Ctrl 2, Shift 4 and Windows 8 added up, and the key's number in Windows
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[serde(default)]
+pub struct Key { pub with: u32, pub key: u32 }
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
-pub struct Config { pub servers: Vec<Server>, pub selected: usize, pub keep: bool, pub boot: bool, pub known: bool, pub updates: bool, pub checked: u64, pub auto: bool, pub retry: bool, pub silent: bool, pub offered: String, pub limit: Limit, pub minutes: u32, pub attempts: u32, pub snooze: u64 }
+pub struct Config { pub servers: Vec<Server>, pub selected: usize, pub keep: bool, pub boot: bool, pub known: bool, pub updates: bool, pub checked: u64, pub auto: bool, pub retry: bool, pub silent: bool, pub offered: String, pub limit: Limit, pub minutes: u32, pub attempts: u32, pub snooze: u64, pub notify: bool, pub close: Close, pub ask: bool, pub shortcuts: bool, pub keys: [Key; 3] }
 impl Default for Config {
     fn default() -> Self {
-        Config { servers: vec![], selected: 0, keep: true, boot: false, known: false, updates: true, checked: 0, auto: false, retry: true, silent: false, offered: String::new(), limit: Limit::Always, minutes: 30, attempts: 10, snooze: 0 }
+        Config { servers: vec![], selected: 0, keep: true, boot: false, known: false, updates: true, checked: 0, auto: false, retry: true, silent: false, offered: String::new(), limit: Limit::Always, minutes: 30, attempts: 10, snooze: 0, notify: true, close: Close::Ask, ask: true, shortcuts: false, keys: [0x78, 0x79, 0x7A].map(|key| Key { with: 3, key }) }
     }
 }
 

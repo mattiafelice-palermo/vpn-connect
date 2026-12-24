@@ -22,7 +22,7 @@ fn env(_: &str) -> Option<String> { None }
 fn env(k: &str) -> Option<String> { std::env::var(k).ok() }
 
 #[cfg(feature = "demo")]
-pub fn sample() -> State { State::Available(Release { version: "0.4.0".into(), url: String::new(), sha256: String::new() }) }
+pub fn sample() -> State { State::Available(Release { version: "0.5.0".into(), url: String::new(), sha256: String::new() }) }
 
 pub fn version() -> String { env("VPN_CONNECT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION").into()) }
 fn numbers(v: &str) -> Option<[u32; 3]> {

@@ -7,25 +7,28 @@ mod flow;
 mod gfx;
 mod history;
 mod http;
+mod keys;
 mod link;
 mod motion;
 mod net;
+mod pop;
 mod stats;
 mod toast;
 mod ui;
 mod update;
 
 use browser::Browser;
-use config::{Config, Limit};
+use config::{Close, Config, Limit};
 use edit::Edit;
 use flow::{Fail, Ready, Stage};
 use gfx::{Gfx, R};
 use history::Session;
 use motion::{glide, Motion};
+use pop::{Act, Look, Pop, Pops};
 use std::{cell::{Cell, RefCell}, collections::VecDeque, sync::{atomic::{AtomicIsize, Ordering::SeqCst}, Arc}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use ui::{Hit, Id, Page, P};
 use vpn_core::{pipe::Pipe, proto::{self, Event, Failure, Phase, Request, Secret, Status}, saml::{self, Start}, wide};
-use windows::{core::*, Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::*}, System::{Com::*, DataExchange::COPYDATASTRUCT, LibraryLoader::*, Threading::*}, UI::{Controls::{MARGINS, WM_MOUSELEAVE}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}}};
+use windows::{core::*, Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::*}, Media::Audio::*, System::{Com::*, DataExchange::COPYDATASTRUCT, LibraryLoader::*, Threading::*}, UI::{Controls::{MARGINS, WM_MOUSELEAVE}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}}};
 
 /// How much of the design's own colour lies over Windows' blur.
 pub const TINT: f32 = 0.7;
@@ -48,6 +51,7 @@ const T_WARN: usize = 7;
 const T_QUIET: usize = 8;
 const T_COUNT: usize = 9;
 const T_NET: usize = 10;
+const T_POP: usize = 11;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum View { Disconnected, Checking, Signin, Connecting(u8), Connected, Waiting, Disconnecting, Failed(&'static str, String) }
@@ -75,7 +79,6 @@ pub enum Msg {
     Updated(std::result::Result<bool, String>),
     /// A notification or its button
     Clicked(String),
-    Balloon(String, String, bool),
 }
 
 static WND: AtomicIsize = AtomicIsize::new(0);
@@ -171,6 +174,8 @@ pub struct App {
     renewing: bool,
     pub why: String,
     pub next: Option<Instant>,
+    /// When the pause before the next attempt began
+    rested: Instant,
     /// openconnect rests until then
     pause: Option<Instant>,
     pub update: update::State,
@@ -180,6 +185,25 @@ pub struct App {
     /// When it last looked for an update by itself
     looked: u64,
     tray_on: Option<bool>,
+    /// Hidden or minimised, with everything for drawing given back
+    asleep: bool,
+    pops: Option<Pops>,
+    /// A shortcut was pressed, so its outcome is shown whatever the settings say
+    asked: bool,
+    /// The question before closing (or, with `leaving`, quitting) and its tick
+    pub asking: bool,
+    pub leaving: bool,
+    pub ticked: bool,
+    /// The snooze that was chosen, in minutes, and since when
+    pub napped: (u32, Instant),
+    /// The snooze menu is open
+    pub naps: bool,
+    pub tab: u8,
+    pub tabbed: Instant,
+    /// The shortcut that waits for its new keys, which ones another program has, and what is wrong
+    pub rec: Option<usize>,
+    pub taken: [bool; 3],
+    pub key_note: String,
 }
 
 thread_local! {
@@ -208,8 +232,9 @@ impl App {
         unsafe { let _ = InvalidateRect(Some(self.h), Some(&c), false); }
     }
     /// Whether the next screen refresh needs a new frame.
-    fn moving(&self) -> bool { (self.anim.is_some() || self.motion.moving()) && self.visible() }
+    fn moving(&self) -> bool { (self.anim.is_some() || self.motion.moving()) && self.visible() || self.pops.as_ref().is_some_and(|p| p.motion.moving()) }
     fn step(&mut self) {
+        if self.pops.as_ref().is_some_and(|p| p.motion.moving()) { self.paint_pops(); }
         if self.anim.is_some() { self.animate(); }
         for a in self.motion.take() { self.redraw_part(a); }
     }
@@ -235,6 +260,12 @@ impl App {
         if self.renewing { return Some("Connecting again".into()); }
         let s = self.next.or(self.pause).map_or(0, |t| t.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000));
         Some(if s > 0 { format!("Next attempt in {}:{:02}", s / 60, s % 60) } else { "Trying now".into() })
+    }
+    /// How much of that pause is over, from 0 to 1
+    fn waited(&self) -> f32 {
+        let Some(t) = self.next.or(self.pause) else { return 1.0 };
+        let all = t.saturating_duration_since(self.rested).as_secs_f32();
+        if all <= 0.0 { 1.0 } else { (self.rested.elapsed().as_secs_f32() / all).min(1.0) }
     }
     pub fn uptime(&self) -> String {
         let s = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()).saturating_sub(self.status.since);
@@ -275,19 +306,20 @@ impl App {
         self.tell(old);
         self.tray(true);
         #[cfg(feature = "demo")]
-        self.note(format!("ICON {}", if self.view == View::Connected { "connected" } else if self.outage || matches!(self.view, View::Failed(..)) { "problem" } else { "plain" }));
+        self.note(format!("ICON {}", self.sign().1));
         self.redraw();
     }
 
     // ---- notifications ----
     fn tell(&mut self, old: View) {
         // What the last one said is over
-        if !matches!(self.view, View::Checking | View::Connecting(_) | View::Waiting | View::Disconnecting) { toast::clear("state"); }
+        if !matches!(self.view, View::Checking | View::Connecting(_) | View::Waiting | View::Disconnecting) { toast::clear("state"); self.unpop(pop::STATE); }
         match self.view.clone() {
             // Whoever heard of the problem also hears that it is over
             View::Connected => { let t = self.told; let _ = self.toast(if self.lost { "Connected again" } else { "Connected" }, &self.status.host.clone(), t); }
             View::Failed(t, d) => { self.toast(t, &d, true); }
             View::Disconnected if matches!(old, View::Connected | View::Disconnecting) => { self.toast("Disconnected", "The VPN is off.", old == View::Connected); }
+            View::Disconnected if self.asked => { self.toast("Disconnected", "The VPN is off.", false); }
             View::Disconnected => {}
             View::Waiting if !self.outage => {
                 self.outage = true;
@@ -299,7 +331,7 @@ impl App {
             _ => return,
         }
         self.stop(T_WARN);
-        (self.outage, self.lost, self.told) = (false, false, false);
+        (self.outage, self.lost, self.told, self.asked) = (false, false, false, false);
     }
     fn warn(&mut self) {
         self.stop(T_WARN);
@@ -320,23 +352,152 @@ impl App {
         let why = if self.online { self.why.clone() } else { "There is no network.".into() };
         self.toast(if self.lost { "VPN connection lost" } else { "VPN not connected yet" }, &format!("{why} The app keeps trying to connect."), true);
     }
+    fn front(&self) -> bool { self.visible() && unsafe { GetForegroundWindow() } == self.h }
     /// Nothing is shown while the app itself is in front, because it says the same.
     fn toast(&mut self, title: &str, text: &str, problem: bool) -> bool {
+        if self.quitting || self.updating || self.front() { return false; }
         // Snoozing holds back everything but the end of the attempts, which needs someone
-        if self.quitting || self.updating || self.cfg.silent && !problem || self.quiet() > now() && !matches!(self.view, View::Failed(..)) || self.visible() && unsafe { GetForegroundWindow() } == self.h { return false; }
+        if !self.asked && (!self.cfg.notify || self.cfg.silent && !problem || self.quiet() > now() && !matches!(self.view, View::Failed(..))) { return false; }
         #[cfg(feature = "demo")]
         self.note(format!("TOAST {title} | {text}"));
         #[cfg(feature = "demo")]
         if std::env::var_os("VPN_CONNECT_TOAST").is_none() { return true; }
-        let sound = problem && !matches!(self.view, View::Connected);
-        if title == "Update available" { toast::show("update", title, text, false, Some(("Update", "update"))); return true; }
-        toast::show("state", title, text, sound, match self.view {
-            View::Failed("Sign-in needed", _) => Some(("Sign in", "connect")),
-            View::Failed(..) => Some(("Try again", "connect")),
-            View::Waiting => Some(("Snooze for 1 hour", "snooze")),
-            _ => None,
-        });
+        let update = title == "Update available";
+        let trouble = problem && matches!(self.view, View::Failed(..) | View::Waiting);
+        // What matters also goes into Windows' own list, for whoever is away or has Do Not Disturb on
+        if update { toast::keep("update", title, text, Some(("Update", "update"))); }
+        else if trouble {
+            toast::keep("state", title, text, match self.view {
+                View::Failed("Sign-in needed", _) => Some(("Sign in", "connect")),
+                View::Failed(..) => Some(("Try again", "connect")),
+                _ => Some(("Snooze for 1 hour", "snooze")),
+            });
+        }
+        if pop::held() && !self.asked { return true; }
+        let usual = pop::usual();
+        let mut p = Pop::new(if update { pop::UPDATE } else { pop::STATE }, Look::Good, title, text, usual);
+        match self.view {
+            _ if update => { p.look = Look::News; p.acts = vec![("Update", Act::Update), ("Later", Act::Later)]; p.stay(3.0 * usual); }
+            View::Failed("Sign-in needed", _) => { p.look = Look::Key; p.acts = vec![("Sign in", Act::Connect), ("Later", Act::Later)]; p.stay(4.0 * usual); }
+            View::Failed(..) => { p.look = Look::Bad; p.acts = vec![("Try again", Act::Connect)]; p.stay(4.0 * usual); }
+            View::Waiting => {
+                p.look = Look::Bad;
+                p.live = title != "VPN keeps dropping";
+                p.acts = vec![("Reconnect", Act::Hurry)];
+                if p.live { p.acts.push(("Snooze", Act::Snooze)); }
+                p.stay(3.0 * usual);
+            }
+            View::Connected => {}
+            _ => p.look = Look::Off,
+        }
+        self.pop(p);
+        if trouble { unsafe { let _ = PlaySoundW(w!("Notification.Default"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT); } }
         true
+    }
+    /// The answer to a shortcut. It shows even while notifications are off, because someone waits for it.
+    fn answer(&mut self, look: Look, title: &str, text: &str) {
+        if self.front() { return; }
+        #[cfg(feature = "demo")]
+        self.note(format!("ANSWER {title} | {text}"));
+        #[cfg(feature = "demo")]
+        if std::env::var_os("VPN_CONNECT_TOAST").is_none() { return; }
+        // Until the outcome takes its place
+        let secs = if look == Look::Busy { 60.0 } else { pop::usual() };
+        self.pop(Pop::new(pop::STATE, look, title, text, secs));
+    }
+    fn pop_timer(&self, ms: u32) { self.timer(T_POP, ms); }
+    /// The last notification is gone.
+    fn trim(&mut self) {
+        self.stop(T_POP);
+        if self.asleep && self.browser.is_none() { unsafe { let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); } }
+    }
+    fn nap(&mut self, minutes: u32) { let t = now() + minutes as u64 * minute(); self.snooze(t); self.napped.0 = minutes; }
+    /// The snooze going on now, in minutes. 0 if there is none, or it was not chosen by length.
+    pub fn chosen(&self) -> u32 { if self.snoozed().is_some() { self.napped.0 } else { 0 } }
+
+    // ---- shortcuts ----
+    /// Asks Windows for the shortcuts, or gives them back.
+    fn bind(&mut self, on: bool) {
+        for (i, k) in self.cfg.keys.iter().enumerate() {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.h), i as i32 + 1);
+                self.taken[i] = on && self.cfg.shortcuts && RegisterHotKey(Some(self.h), i as i32 + 1, HOT_KEY_MODIFIERS(k.with) | MOD_NOREPEAT, k.key).is_err();
+            }
+        }
+    }
+    /// While new keys are being chosen, the old ones must reach the window like any other.
+    fn record(&mut self, i: Option<usize>) {
+        if self.rec == i { return; }
+        self.rec = i;
+        self.key_note.clear();
+        self.bind(i.is_none());
+        self.redraw();
+    }
+    fn choose(&mut self, k: VIRTUAL_KEY) {
+        let Some(i) = self.rec else { return };
+        let Some(new) = keys::pressed(k) else { return };
+        if k == VK_ESCAPE && new.with == 0 { return self.record(None); }
+        let others: Vec<_> = ["Connect", "Disconnect", "Quit"].into_iter().enumerate().filter(|o| o.0 != i).map(|(n, t)| (self.cfg.keys[n], t)).collect();
+        if let Some(why) = keys::refuse(new, &others) { self.key_note = why; return self.redraw(); }
+        let old = std::mem::replace(&mut self.cfg.keys[i], new);
+        self.bind(true);
+        if self.taken[i] {
+            self.cfg.keys[i] = old;
+            self.bind(false);
+            self.key_note = format!("Another program uses {}. Choose other keys.", keys::names(new).join("+"));
+        } else {
+            self.cfg.save();
+            self.rec = None;
+            self.key_note.clear();
+        }
+        self.redraw();
+    }
+    fn shortcut(&mut self, n: usize) {
+        self.note(format!("Shortcut: {}", ["connect", "disconnect", "quit"][n.min(2)]));
+        let host = self.cfg.server().host.clone();
+        if n >= 2 { return self.leaving(); }
+        if self.updating { return self.answer(Look::Busy, "Updating", "This takes a few seconds."); }
+        if self.view == View::Disconnecting { return self.answer(Look::Busy, "Disconnecting", &host); }
+        if n == 1 {
+            if !self.wanted() { return self.answer(Look::Off, "Not connected", "The VPN is off."); }
+            self.asked = true;
+            self.disconnect();
+            if self.view == View::Disconnecting { self.answer(Look::Busy, "Disconnecting", &host); }
+            return;
+        }
+        match self.view {
+            View::Connected => { let t = format!("{host}, since {}", history::clock(self.status.since)); return self.answer(Look::Good, "Already connected", &t); }
+            View::Signin => return self.show(),
+            View::Waiting => self.hurry(),
+            View::Disconnected | View::Failed(..) => { self.connect(); if self.cfg.servers.is_empty() { return; } }
+            _ => {}
+        }
+        self.asked = true;
+        self.answer(Look::Busy, "Connecting", &host);
+    }
+
+    // ---- closing ----
+    /// The window's X, Alt+F4 or the taskbar's own menu.
+    fn shut(&mut self) {
+        if self.asking { return; }
+        match self.cfg.close {
+            Close::Tray => self.hide(),
+            Close::Quit => self.leaving(),
+            Close::Ask => { if !self.visible() { self.show(); } self.question(false); }
+        }
+    }
+    /// Quit was chosen: ask first, unless that was switched off.
+    fn leaving(&mut self) {
+        if self.quitting || self.updating { return; }
+        if !self.cfg.ask { return self.quit(); }
+        self.show();
+        self.question(true);
+    }
+    fn question(&mut self, leaving: bool) {
+        (self.asking, self.leaving, self.ticked) = (true, leaving, !leaving);
+        (self.focus, self.keys, self.naps) = (None, false, false);
+        self.record(None);
+        self.redraw();
     }
     /// Until when notifications are held back, by the person or by the app itself.
     pub fn quiet(&self) -> u64 { self.cfg.snooze.max(self.hush) }
@@ -344,6 +505,7 @@ impl App {
     fn arm(&self) { if let Some(t) = self.snoozed() { self.timer(T_QUIET, ((t - now()).min(86400 * 2) * 1000 + 500) as u32); } }
     fn snooze(&mut self, until: u64) {
         (self.cfg.snooze, self.hush) = (until, 0);
+        self.napped = (0, Instant::now());
         self.cfg.save();
         self.note(if until > 0 { format!("Notifications snoozed until {}", history::clock(until)) } else { "Notifications are on again".into() });
         if until > 0 { self.arm(); } else { self.awake(); }
@@ -441,7 +603,8 @@ impl App {
         self.wait(if self.online { secs } else { 30 });
     }
     fn wait(&mut self, secs: u64) {
-        self.next = Some(Instant::now() + Duration::from_secs(secs));
+        self.rested = Instant::now();
+        self.next = Some(self.rested + Duration::from_secs(secs));
         self.go(View::Waiting);
         self.retry();
     }
@@ -641,7 +804,8 @@ impl App {
         let s = match e { Event::Log { line } => {
                 // "sleep 10s, remaining timeout 60s"
                 if let Some(n) = line.strip_prefix("sleep ").and_then(|r| r.split('s').next()).and_then(|n| n.parse::<u64>().ok()).filter(|n| *n < 600) {
-                    self.pause = Some(Instant::now() + Duration::from_secs(n));
+                    self.rested = Instant::now();
+                    self.pause = Some(self.rested + Duration::from_secs(n));
                     self.retry();
                 }
                 return self.note(line);
@@ -762,17 +926,7 @@ impl App {
                 }
             }
             Msg::Service(e) => self.service(e),
-            Msg::Balloon(t, d, warn) => { self.balloon(&t, &d, warn); }
-            Msg::Clicked(what) => {
-                self.note(format!("Notification clicked: {what}"));
-                match what.as_str() {
-                    // The window opens by itself if Microsoft asks for something
-                    "connect" => self.connect(),
-                    "snooze" => if self.snoozed().is_none() { let t = now() + 60 * minute(); self.snooze(t) },
-                    "update" => { self.show(); self.click(Id::News) }
-                    _ => { self.show(); if matches!(self.view, View::Failed("Sign-in needed", _)) { self.connect(); } }
-                }
-            }
+            Msg::Clicked(what) => self.clicked(&what),
             Msg::Latency(l) => { self.latency = Some(l); self.redraw(); }
             Msg::Network => self.network(),
             Msg::Forgotten(id, ok) => {
@@ -785,12 +939,26 @@ impl App {
         }
     }
 
-    /// Looks for an update, unless the last look was less than so many hours ago. The app can stay open for weeks.
-    fn look(&mut self, hours: u64) {
+    /// A notification, its button, or the same in Windows' list
+    fn clicked(&mut self, what: &str) {
+        self.note(format!("Notification clicked: {what}"));
+        match what {
+            // The window opens by itself if Microsoft asks for something
+            "connect" => self.connect(),
+            "hurry" => self.hurry(),
+            "snooze" => if self.snoozed().is_none() { self.nap(60) },
+            "update" => { self.show(); self.click(Id::News) }
+            _ => { self.show(); if matches!(self.view, View::Failed("Sign-in needed", _)) { self.connect(); } }
+        }
+    }
+
+    /// Looks for an update, unless the last look was less than so many seconds ago. The app can stay open for weeks.
+    fn look(&mut self, secs: u64) -> bool {
         let idle = matches!(self.update, update::State::Unknown | update::State::Latest | update::State::Updated | update::State::Failed(_));
-        if !self.cfg.updates || !idle || now().saturating_sub(self.looked) < hours * hour() { return; }
+        if !self.cfg.updates || !idle || now().saturating_sub(self.looked) < secs { return false; }
         self.looked = now();
         update::check(false);
+        true
     }
 
     /// The files are in place. The new version opens exactly where this one is and then closes it.
@@ -801,15 +969,18 @@ impl App {
         unsafe {
             let _ = GetWindowPlacement(self.h, &mut at);
             let _ = GetWindowRect(self.h, &mut r);
+            if IsIconic(self.h).as_bool() { r = at.rcNormalPosition; }
             if IsZoomed(self.h).as_bool() { r = at.rcNormalPosition; args.push("--max".into()); }
             args.push(format!("--at={},{},{},{}", r.left, r.top, r.right - r.left, r.bottom - r.top));
-            if !self.visible() { args.push("--tray".into()); } else if GetForegroundWindow() != self.h { args.push("--behind".into()); }
+            if !IsWindowVisible(self.h).as_bool() { args.push("--tray".into()); }
             if self.was_on { args.push("--vpn-was-on".into()); }
             plain_swap(self.h, true);
         }
+        // The new version asks Windows for the same keys
+        self.bind(false);
         match std::process::Command::new(config::exe()).args(args).spawn() {
             Ok(p) => { self.note("New version started"); unsafe { let _ = AllowSetForegroundWindow(p.id()); } }
-            Err(e) => { self.updating = false; self.note(format!("Update: {e}")); self.update = update::State::Failed("The new version is installed. Quit and open VPN Connect again to use it.".into()); self.redraw(); }
+            Err(e) => { self.updating = false; self.bind(true); self.note(format!("Update: {e}")); self.update = update::State::Failed("The new version is installed. Quit and open VPN Connect again to use it.".into()); self.redraw(); }
         }
     }
 
@@ -830,10 +1001,11 @@ impl App {
         // While the sign-in panel is out, the glass on the left stays exactly as it was
         let glow = if self.split() && self.before.right > 0 { self.base_w } else { w };
         self.motion.begin();
-        let mut p = P { g, a: self, hits: vec![], w, h, max_scroll: 0.0, live: R::default() };
+        let mut p = P { g, a: self, hits: vec![], w, h, max_scroll: 0.0, live: R::default(), base: (1.0, 0.0), drop: None };
         let mut ok = Ok(());
         for c in parts {
             p.hits.clear();
+            p.drop = None;
             ok = ok.and(g.frame(dc, (c.left, c.top, c.right - c.left, c.bottom - c.top), (w, h), glow, TINT, |_| p.all()));
         }
         let (hits, max, live) = (p.hits, p.max_scroll, p.live);
@@ -852,11 +1024,21 @@ impl App {
         unsafe {
             let _ = ShowWindow(self.h, if IsIconic(self.h).as_bool() { SW_RESTORE } else { SW_SHOW });
             let _ = SetForegroundWindow(self.h);
+            // Windows sometimes refuses that. Then the window at least comes to the top.
+            if GetForegroundWindow() != self.h { self.lift(); }
         }
+        // The window says it all now
+        for k in [pop::STATE, pop::UPDATE] { self.unpop(k); }
+        self.seen();
+    }
+    fn lift(&self) { unsafe { for z in [HWND_TOPMOST, HWND_NOTOPMOST] { let _ = SetWindowPos(self.h, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } } }
+    /// Someone looks at the window again.
+    fn seen(&mut self) {
+        self.asleep = false;
         if self.view == View::Connected { self.timer(T_TICK, 1000); self.tick(); }
         if self.view == View::Waiting { self.retry(); }
         // The first look is a few seconds after the start
-        if self.looked > 0 { self.look(1); }
+        if self.looked > 0 { self.look(hour()); }
         self.recall();
         self.redraw();
     }
@@ -866,6 +1048,9 @@ impl App {
     }
     /// Drops the drawing objects and hands unused memory back while nobody is looking.
     fn slim(&mut self) {
+        self.asleep = true;
+        self.naps = false;
+        self.record(None);
         self.gfx = None;
         self.past = None;
         self.motion.clear();
@@ -874,7 +1059,7 @@ impl App {
         self.last = None;
         if self.browser.is_none() { unsafe { let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); } }
     }
-    fn end(&mut self) { toast::clear("state"); toast::clear("update"); self.leave("The app was closed.", false); config::release_links(); self.tray(false); unsafe { let _ = DestroyWindow(self.h); } }
+    fn end(&mut self) { toast::clear("state"); toast::clear("update"); self.leave("The app was closed.", false); config::release_links(); self.tray(false); self.pops = None; unsafe { let _ = DestroyWindow(self.h); } }
     fn quit(&mut self) {
         self.quitting = true;
         match self.view {
@@ -890,7 +1075,11 @@ impl App {
         self.open = open;
         let k = self.k();
         let mut now = RECT::default();
-        unsafe { let _ = GetWindowRect(self.h, &mut now); }
+        unsafe {
+            let _ = GetWindowRect(self.h, &mut now);
+            // A minimised window is parked far outside the screen
+            if IsIconic(self.h).as_bool() { now = self.placement().rcNormalPosition; }
+        }
         let fixed = unsafe { IsZoomed(self.h).as_bool() };
         let from = self.anim.take().map_or(now, |_| now);
         let to = if open {
@@ -915,6 +1104,11 @@ impl App {
         self.anim = Some(Anim { from, to, last: None, at: if still { 1.0 } else { 0.0 }, open });
         if still { self.animate(); } else if let Some(g) = &self.gfx { g.reserve((to.right - to.left).max(from.right - from.left), to.bottom - to.top); }
     }
+    fn placement(&self) -> WINDOWPLACEMENT {
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        unsafe { let _ = GetWindowPlacement(self.h, &mut p); }
+        p
+    }
     /// Windows can turn animation effects off for everyone.
     fn taste(&self) {
         let mut on = BOOL(1);
@@ -931,7 +1125,11 @@ impl App {
         let e = glide(t);
         let mix = |a: i32, b: i32| a + ((b - a) as f32 * e).round() as i32;
         let (l, r, open) = (mix(a.from.left, a.to.left), mix(a.from.right, a.to.right), a.open);
-        if a.from != a.to { unsafe { let _ = SetWindowPos(self.h, None, l, a.to.top, r - l, a.to.bottom - a.to.top, SWP_NOZORDER | SWP_NOACTIVATE); } }
+        let (from, to) = (a.from, a.to);
+        if from != to { unsafe {
+            if IsIconic(self.h).as_bool() { let p = WINDOWPLACEMENT { rcNormalPosition: RECT { left: l, right: r, ..to }, showCmd: SW_SHOWMINNOACTIVE.0 as u32, ..self.placement() }; let _ = SetWindowPlacement(self.h, &p); }
+            else { let _ = SetWindowPos(self.h, None, l, to.top, r - l, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE); }
+        } }
         if t >= 1.0 {
             self.anim = None;
             if open && self.browser.is_some() {
@@ -982,6 +1180,10 @@ impl App {
         match self.page { Page::Connect => self.redraw_part(self.live), Page::Stats => self.redraw(), _ => {} }
     }
 
+    /// The tray icon: green dot, red, orange, or grey while the VPN is off
+    fn sign(&self) -> (u16, &'static str) {
+        match self.view { View::Connected => (2, "connected"), View::Failed(..) => (3, "problem"), View::Disconnected => (4, "off"), _ => (5, "busy") }
+    }
     fn tray(&mut self, on: bool) {
         let lit = self.view == View::Connected;
         unsafe {
@@ -989,7 +1191,7 @@ impl App {
             if !on { let _ = Shell_NotifyIconW(NIM_DELETE, &n); self.tray_on = None; return; }
             n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
             n.uCallbackMessage = WM_TRAY;
-            n.hIcon = icon(if lit { 2 } else if self.outage || matches!(self.view, View::Failed(..)) { 3 } else { 1 }, GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(self.h)));
+            n.hIcon = icon(self.sign().0, GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(self.h)));
             let tip = match &self.view { View::Connected => format!("VPN Connect: connected to {}", self.status.host), View::Failed(t, _) => format!("VPN Connect: {}", t.to_lowercase()), View::Disconnected => "VPN Connect: disconnected".into(), View::Waiting => "VPN Connect: reconnecting".into(), _ => "VPN Connect: working".into() };
             for (d, s) in n.szTip.iter_mut().take(127).zip(tip.encode_utf16()) { *d = s; }
             if self.tray_on.is_none() || !Shell_NotifyIconW(NIM_MODIFY, &n).as_bool() { let _ = Shell_NotifyIconW(NIM_ADD, &n); }
@@ -998,14 +1200,6 @@ impl App {
         }
     }
     fn nid(&self) -> NOTIFYICONDATAW { NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.h, uID: 1, ..Default::default() } }
-    fn balloon(&self, t: &str, d: &str, warn: bool) -> bool {
-        let mut n = self.nid();
-        n.uFlags = NIF_INFO;
-        n.dwInfoFlags = if warn { NIIF_WARNING } else { NIIF_NONE | NIIF_NOSOUND };
-        for (o, s) in n.szInfoTitle.iter_mut().take(63).zip(t.encode_utf16()) { *o = s; }
-        for (o, s) in n.szInfo.iter_mut().take(255).zip(d.encode_utf16()) { *o = s; }
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &n).as_bool() }
-    }
 
     // ---- input ----
     fn at(&self, x: f32, y: f32) -> Option<Id> { self.hits.iter().rev().find(|h| h.r.has(x, y)).map(|h| h.id) }
@@ -1040,14 +1234,36 @@ impl App {
     }
     fn click(&mut self, id: Id) {
         let sure = std::mem::take(&mut self.sure);
+        let naps = std::mem::take(&mut self.naps);
+        if !matches!(id, Id::Key(_)) { self.record(None); }
         match id {
-            Id::Nav(p) => { self.page = p; self.scroll = 0.0; self.chart_x = None; if p == Page::Stats { self.ticks = 0; } }
+            Id::Nav(p) => { self.page = p; self.scroll = 0.0; self.chart_x = None; if p == Page::Stats { self.ticks = 0; } if p == Page::Settings && self.look(minute()) { self.update = update::State::Checking; } }
             Id::Pick => { self.page = Page::Servers; self.scroll = 0.0; }
             Id::Primary => match self.view { View::Disconnected | View::Failed(..) => self.connect(), _ => self.disconnect() },
             Id::Now => self.hurry(),
             Id::Tab(h) => { self.history = h; self.scroll = 0.0; self.chart_x = None; self.ticks = 0; self.turned = Instant::now(); }
             Id::Wipe => if sure { history::clear(); self.past = Some(vec![]); self.scroll = 0.0; self.note("History deleted"); } else { self.sure = true },
-            Id::Snooze => { let t = if self.snoozed().is_some() { 0 } else { now() + 60 * minute() }; self.snooze(t) }
+            Id::Snooze => self.naps = !naps,
+            Id::Nap(0) => self.snooze(0),
+            Id::Nap(n) => self.nap(n),
+            Id::Set(n) => if self.tab != n { self.tab = n; self.tabbed = Instant::now(); self.scroll = 0.0; },
+            Id::Closing(c) => { self.cfg.close = c; self.cfg.save(); }
+            Id::Key(i) => { let i = i as usize; self.record(if self.rec == Some(i) { None } else { Some(i) }) }
+            Id::Example => { let mut p = Pop::new(pop::STATE, Look::Good, "This is a notification", "It closes by itself after a few seconds.", pop::usual()); p.acts = vec![("Got it", Act::Later)]; self.pop(p); }
+            Id::Quit => self.leaving(),
+            Id::Tick => { self.ticked ^= true; }
+            Id::Stay => {
+                self.asking = false;
+                if !self.leaving {
+                    if self.ticked { self.cfg.close = Close::Tray; self.cfg.save(); }
+                    return self.hide();
+                }
+            }
+            Id::Leave => {
+                self.asking = false;
+                if self.ticked { if self.leaving { self.cfg.ask = false; } else { self.cfg.close = Close::Quit; } self.cfg.save(); }
+                return self.quit();
+            }
             Id::Limit(l) => { self.cfg.limit = l; self.cfg.save(); }
             Id::Less | Id::More => {
                 let up = id == Id::More;
@@ -1091,13 +1307,12 @@ impl App {
                 }
             }
             Id::Toggle(n) => {
-                match n { 0 => self.cfg.keep ^= true, 1 => { self.cfg.boot ^= true; config::set_boot(self.cfg.boot) } 2 => self.cfg.auto ^= true, 3 => { self.cfg.retry ^= true; if self.view == View::Connected { self.want = self.cfg.retry; } } 4 => self.cfg.updates ^= true, 6 => return self.click(Id::Snooze), _ => self.cfg.silent ^= true }
+                match n { 0 => self.cfg.keep ^= true, 1 => { self.cfg.boot ^= true; config::set_boot(self.cfg.boot) } 2 => self.cfg.auto ^= true, 3 => { self.cfg.retry ^= true; if self.view == View::Connected { self.want = self.cfg.retry; } } 4 => self.cfg.updates ^= true, 5 => self.cfg.silent ^= true, 7 => self.cfg.notify ^= true, 8 => self.cfg.ask ^= true, _ => { self.cfg.shortcuts ^= true; self.bind(true); } }
                 self.cfg.save();
                 if n == 0 && !self.cfg.keep && self.browser.is_none() { for id in self.cfg.saved() { browser::forget(id); } }
             }
             Id::News => {
                 self.click(Id::Nav(Page::Settings));
-                self.scroll = 1e5;
                 if matches!(self.update, update::State::Available(_)) { self.click(Id::Update); }
             }
             Id::Update => match self.update.clone() {
@@ -1106,10 +1321,10 @@ impl App {
                 _ => { self.update = update::State::Checking; update::check(true) }
             },
             Id::Forget => if self.browser.is_none() { for id in self.cfg.saved() { browser::forget(id); } },
-            // Both leave the app in the tray. Only its menu there quits.
-            Id::Min | Id::Close => self.hide(),
+            Id::Min => { unsafe { let _ = ShowWindow(self.h, SW_MINIMIZE); } return self.slim(); }
+            Id::Close => self.shut(),
             Id::Max => unsafe { let _ = ShowWindow(self.h, if IsZoomed(self.h).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }); },
-            Id::Paste | Id::Pin | Id::Draft | Id::Chart | Id::LogBox => {}
+            Id::Paste | Id::Pin | Id::Draft | Id::Chart | Id::LogBox | Id::Pop(..) => {}
         }
         self.recall();
         self.redraw();
@@ -1128,6 +1343,7 @@ impl App {
         if s != self.scroll { self.scroll = s; self.redraw(); }
     }
     fn key(&mut self, k: VIRTUAL_KEY) {
+        if self.rec.is_some() { return self.choose(k); }
         if k == VK_TAB {
             let ids: Vec<Id> = self.hits.iter().filter(|h| h.tab).map(|h| h.id).collect();
             if ids.is_empty() { return; }
@@ -1140,9 +1356,9 @@ impl App {
         let h = self.h;
         if let Some(e) = self.field() { if e.key(k, h) { return self.edited(); } }
         match k {
-            VK_RETURN => match self.focus { Some(Id::Draft) => self.click(Id::Save), Some(Id::Paste) => self.click(Id::UsePaste), Some(Id::Pin) => {} Some(i) => self.click(i), None => if self.page == Page::Connect && matches!(self.view, View::Disconnected | View::Failed(..)) { self.click(Id::Primary) } },
+            VK_RETURN => match self.focus { Some(Id::Draft) => self.click(Id::Save), Some(Id::Paste) => self.click(Id::UsePaste), Some(Id::Pin) => {} Some(i) => self.click(i), None if self.asking => self.click(if self.leaving { Id::Leave } else { Id::Stay }), None => if self.page == Page::Connect && matches!(self.view, View::Disconnected | View::Failed(..)) { self.click(Id::Primary) } },
             VK_SPACE => if let Some(i) = self.focus.filter(|i| !matches!(i, Id::Draft | Id::Paste | Id::Pin)) { self.click(i) },
-            VK_ESCAPE => { if self.adding { self.adding = false; } self.focus = None; self.redraw(); }
+            VK_ESCAPE => { (self.asking, self.naps) = (false, false); if self.adding { self.adding = false; } self.focus = None; self.redraw(); }
             VK_UP => self.wheel(40.0),
             VK_DOWN => self.wheel(-40.0),
             VK_PRIOR => self.wheel(300.0),
@@ -1221,7 +1437,7 @@ fn tray_menu() {
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         if let Some(t) = quiet { let _ = AppendMenuW(m, MF_STRING, 10, PCWSTR(wide(&format!("Notifications are snoozed until {}. Turn on", history::clock(t))).as_ptr())); }
         else if let Ok(s) = CreatePopupMenu() {
-            for (id, t) in [(6, w!("For 30 minutes")), (7, w!("For 1 hour")), (8, w!("For 4 hours")), (9, w!("Until tomorrow morning"))] { let _ = AppendMenuW(s, MF_STRING, id, t); }
+            for (id, t) in [(6, w!("For 15 minutes")), (7, w!("For 30 minutes")), (8, w!("For 45 minutes")), (11, w!("For 1 hour")), (12, w!("For 4 hours")), (9, w!("Until tomorrow morning"))] { let _ = AppendMenuW(s, MF_STRING, id, t); }
             let _ = AppendMenuW(m, MF_POPUP, s.0 as usize, w!("Snooze notifications"));
         }
         let _ = AppendMenuW(m, MF_STRING, 4, w!("Quit"));
@@ -1237,7 +1453,7 @@ fn tray_menu() {
         let c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, owner, None).0;
         let _ = KillTimer(Some(h), T_ANIM);
         let _ = DestroyMenu(m);
-        with(|a| match c { 1 => a.show(), 2 => a.connect(), 3 => a.disconnect(), 4 => a.quit(), 5 => a.hurry(), 6 => a.snooze(now() + 1800), 7 => a.snooze(now() + 3600), 8 => a.snooze(now() + 4 * 3600), 9 => a.snooze(history::morning(now())), 10 => a.snooze(0), _ => {} });
+        with(|a| match c { 1 => a.show(), 2 => a.connect(), 3 => a.disconnect(), 4 => a.leaving(), 5 => a.hurry(), 6 => a.nap(15), 7 => a.nap(30), 8 => a.nap(45), 11 => a.nap(60), 12 => a.nap(240), 9 => a.snooze(history::morning(now())), 10 => a.snooze(0), _ => {} });
     }
 }
 
@@ -1330,7 +1546,9 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 if !done { let _ = InvalidateRect(Some(h), None, false); }
                 zero
             }
-            WM_SIZE => { with(|a| if a.anim.is_none() { if a.open { a.layout_child(); } a.redraw(); }); zero }
+            // Minimised from the taskbar or a Windows shortcut, and back
+            WM_SIZE if w.0 == SIZE_MINIMIZED as usize => { with(|a| a.slim()); zero }
+            WM_SIZE => { with(|a| if a.asleep && a.visible() { a.seen(); }); with(|a| if a.anim.is_none() { if a.open { a.layout_child(); } a.redraw(); }); zero }
             WM_DPICHANGED => {
                 let r = &*(l.0 as *const RECT);
                 let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1364,6 +1582,8 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     a.down = id;
                     a.keys = false;
                     if let Some(i @ (Id::Paste | Id::Pin | Id::Draft)) = id { a.place(i, x, false); a.focus = id; } else { a.focus = None; }
+                    // A click next to the open menu closes it
+                    if id.is_none() { a.naps = false; }
                     a.redraw();
                 });
                 zero
@@ -1378,6 +1598,9 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_CAPTURECHANGED => { with(|a| a.down = None); zero }
             WM_MOUSEWHEEL => { with(|a| a.wheel((w.0 >> 16) as i16 as f32 / 120.0 * 60.0)); zero }
+            WM_SYSKEYDOWN if with(|a| a.rec.is_some()) == Some(true) => { with(|a| a.key(VIRTUAL_KEY(w.0 as u16))); zero }
+            WM_KILLFOCUS => { with(|a| a.record(None)); zero }
+            WM_HOTKEY => { with(|a| a.shortcut(w.0.wrapping_sub(1))); zero }
             WM_KEYDOWN => { with(|a| a.key(VIRTUAL_KEY(w.0 as u16))); zero }
             WM_CHAR => { if let Some(c) = char::from_u32(w.0 as u32) { with(|a| { if edit::ctrl() && !c.is_alphanumeric() { return; } if !c.is_control() { if let Some(e) = a.field() { e.char(c); a.edited(); } } }); } zero }
             // While a window is dragged or a menu is open, Windows runs its own loop and ours stands still
@@ -1386,7 +1609,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             WM_TIMER if w.0 == T_ANIM => { if with(|a| { let m = a.moving(); if m { a.step(); } m }) == Some(true) { let _ = UpdateWindow(h); } zero }
             WM_SETTINGCHANGE => { with(|a| a.taste()); DefWindowProcW(h, m, w, l) }
             WM_TIMER => {
-                with(|a| match w.0 { T_REVEAL => a.reveal(), T_TICK => a.tick(), T_QUIT => a.end(), T_UPDATE => { a.timer(T_UPDATE, (hour() * 1000) as u32); a.look(3) }, T_RETRY => a.retry(), T_WARN => a.warn(), T_QUIET => a.awake(), T_COUNT => a.count(), T_NET => a.settled(), _ => {} });
+                with(|a| match w.0 { T_REVEAL => a.reveal(), T_TICK => a.tick(), T_QUIT => a.end(), T_UPDATE => { a.timer(T_UPDATE, (hour() * 1000) as u32); a.look(3 * hour()); }, T_RETRY => a.retry(), T_WARN => a.warn(), T_QUIET => a.awake(), T_COUNT => a.count(), T_NET => a.settled(), T_POP => a.paint_pops(), _ => {} });
                 zero
             }
             WM_MSG => {
@@ -1404,8 +1627,6 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             WM_TRAY => {
                 match l.0 as u32 {
                     WM_LBUTTONUP | WM_LBUTTONDBLCLK => { with(|a| a.show()); }
-                    // The notification itself was clicked
-                    NIN_BALLOONUSERCLICK => { with(|a| { a.show(); if matches!(a.view, View::Failed("Sign-in needed", _)) { a.connect(); } }); }
                     WM_RBUTTONUP => tray_menu(),
                     _ => {}
                 }
@@ -1423,9 +1644,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 LRESULT(1)
             }
             WM_POWERBROADCAST => { if w.0 as u32 == PBT_APMRESUMEAUTOMATIC { with(|a| a.wake()); } LRESULT(1) }
-            WM_CLOSE => { with(|a| a.hide()); zero }
-            // The taskbar button and Windows shortcuts minimise this way
-            WM_SYSCOMMAND if w.0 & 0xfff0 == SC_MINIMIZE as usize => { with(|a| a.hide()); zero }
+            WM_CLOSE => { with(|a| a.shut()); zero }
             WM_ENDSESSION => { if w.0 != 0 { config::release_links(); with(|a| a.leave("Windows shut down or signed out.", false)); } zero }
             WM_DESTROY => { PostQuitMessage(0); zero }
             // Explorer restarted: the tray icon has to be added again
@@ -1464,6 +1683,7 @@ fn main() -> Result<()> {
         let i: HINSTANCE = GetModuleHandleW(None)?.into();
         TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         RegisterClassExW(&WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(proc), hInstance: i, lpszClassName: class, hIcon: icon(1, 32), hIconSm: icon(1, 16), hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() });
+        pop::register(i);
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(child_proc), hInstance: i, lpszClassName: w!("VpnConnectPage"), hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0), ..Default::default() });
         let h = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("VPN Connect"), WS_OVERLAPPEDWINDOW & !WS_SYSMENU | WS_CLIPCHILDREN, CW_USEDEFAULT, 0, 480, 600, None, None, Some(i), None)?;
         WND.store(h.0 as isize, SeqCst);
@@ -1481,7 +1701,7 @@ fn main() -> Result<()> {
             h, child, menu, gfx: None, page: Page::Connect, view: View::Disconnected, hover: None, down: None, focus: None, keys: false, scroll: 0.0, max_scroll: 0.0,
             paste: Edit { secret: true, ..Default::default() }, pin: Edit::default(), draft: Edit::default(), draft_bad: false, adding: false, external: false, page_host: String::new(),
             base_w: MIN.0, open: false, before: RECT::default(), anim: None, hits: vec![], status: Status::default(), speed: VecDeque::new(), motion: Motion::new(), born: Instant::now(), turned: Instant::now(), headed: Instant::now(), said: Instant::now(), moved: Instant::now(), drawn: Page::Connect, live: R::default(), sample: Default::default(), last: None, latency: None, ticks: 0,
-            log: VecDeque::new(), chart_x: None, gen: 0, stage: Stage::Gateway, gateway: String::new(), start: None, browser: None, loaded: false, link: None, quitting: false, want: false, auto: false, tries: 0, began: None, drops: vec![], hush: 0, session: None, past: None, history: false, sure: false, outage: false, lost: false, told: false, online: true, base: None, place: None, cut: false, renewing: false, why: String::new(), next: None, pause: None, update: update::State::Unknown, updating: false, was_on: false, looked: 0, tray_on: None, cfg,
+            log: VecDeque::new(), chart_x: None, gen: 0, stage: Stage::Gateway, gateway: String::new(), start: None, browser: None, loaded: false, link: None, quitting: false, want: false, auto: false, tries: 0, began: None, drops: vec![], hush: 0, session: None, past: None, history: false, sure: false, outage: false, lost: false, told: false, online: true, base: None, place: None, cut: false, renewing: false, why: String::new(), next: None, pause: None, update: update::State::Unknown, updating: false, was_on: false, looked: 0, tray_on: None, rested: Instant::now(), asleep: false, pops: None, asked: false, asking: false, leaving: false, ticked: false, napped: (0, Instant::now()), naps: false, tab: 0, tabbed: Instant::now(), rec: None, taken: [false; 3], key_note: String::new(), cfg,
         };
         let pin = app.cfg.server().pin.clone();
         app.pin.set(&pin);
@@ -1490,6 +1710,7 @@ fn main() -> Result<()> {
         history::tidy();
         toast::register();
         app.arm();
+        app.bind(true);
         app.timer(T_UPDATE, 8000);
         app.online = net::watch();
         if app.cfg.auto && !app.cfg.servers.is_empty() { app.want = true; app.why = "Connecting as it opened.".into(); app.fresh(); app.wait(0); }
@@ -1497,12 +1718,12 @@ fn main() -> Result<()> {
         demo(&mut app);
         app.taste();
         app.drawn = app.page;
-        for t in [&mut app.turned, &mut app.headed, &mut app.said, &mut app.moved] { *t = Instant::now() - Duration::from_secs(9); }
+        for t in [&mut app.turned, &mut app.headed, &mut app.said, &mut app.moved, &mut app.tabbed] { *t = Instant::now() - Duration::from_secs(9); }
         APP.with(|a| *a.borrow_mut() = Some(app));
         if from.is_some() {
             if let [x, y, w, t] = of("--at=").unwrap_or("").split(',').filter_map(|n| n.parse::<i32>().ok()).collect::<Vec<_>>()[..] { let _ = SetWindowPos(h, None, x, y, w, t, SWP_NOZORDER | SWP_NOACTIVATE); }
             with(|a| {
-                if let Some(p) = [Page::Connect, Page::Servers, Page::Stats, Page::Log, Page::Settings].into_iter().find(|p| of("--page=") == Some(&(*p as u8).to_string())) { a.page = p; a.drawn = p; a.scroll = if p == Page::Settings { 1e5 } else { 0.0 }; }
+                if let Some(p) = [Page::Connect, Page::Servers, Page::Stats, Page::Log, Page::Settings].into_iter().find(|p| of("--page=") == Some(&(*p as u8).to_string())) { a.page = p; a.drawn = p; }
                 a.update = update::State::Updated;
                 a.note(format!("Updated to version {}", update::version()));
                 if has("--vpn-was-on") { a.resume(); }
@@ -1510,8 +1731,11 @@ fn main() -> Result<()> {
             plain_swap(h, true);
         }
         if has("--tray") { with(|a| a.slim()); }
-        else if let Some(old) = from.filter(|_| has("--behind")) { let _ = SetWindowPos(h, Some(old), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); }
-        else { let _ = ShowWindow(h, if has("--max") { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL }); }
+        else {
+            let _ = ShowWindow(h, if has("--max") { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
+            // Windows' permission prompt took the focus away, so this would open behind other windows. Whoever asked for the update wants to see it.
+            if from.is_some() { with(|a| a.lift()); }
+        }
         if let Some(old) = from {
             // Fully drawn first, so that nothing flickers when the old window goes
             let _ = UpdateWindow(h);
@@ -1573,16 +1797,26 @@ fn demo(a: &mut App) {
         "accounts" => { a.page = Page::Servers; let s = &mut a.cfg.servers[0]; s.accounts = ["me@example.com", "admin@example.com", ""].iter().enumerate().map(|(i, u)| config::Account { id: i as u32, user: u.to_string(), known: true }).collect(); s.account = 1; }
         "news" => a.update = update::sample(),
         "news-on" => { a.view = View::Connected; a.update = update::sample(); }
-        "news-busy" => { a.page = Page::Stats; a.update = update::State::Downloading("0.4.0".into(), 0.43); }
+        "news-busy" => { a.page = Page::Stats; a.update = update::State::Downloading("0.5.0".into(), 0.43); }
         "servers-on" => { a.page = Page::Servers; a.view = View::Connected; a.cfg.servers[0].accounts[0].user = "firstname.lastname@example.com".into(); }
         "waiting" => { a.view = View::Waiting; a.why = "The server could not be reached.".into(); a.next = Some(Instant::now() + Duration::from_secs(20)); }
         "interrupted" => { a.view = View::Waiting; a.outage = true; a.why = "The network was interrupted.".into(); a.pause = Some(Instant::now() + Duration::from_secs(20)); a.retry(); }
         "offline" => { a.view = View::Waiting; a.online = false; a.next = Some(Instant::now() + Duration::from_secs(20)); }
-        "snoozed" => { a.view = View::Waiting; a.outage = true; a.why = "The server ended the session.".into(); a.next = Some(Instant::now() + Duration::from_secs(20)); a.cfg.limit = Limit::Attempts; a.tries = 4; a.hush = now() + 1800; }
+        "snoozed" => { a.view = View::Waiting; a.outage = true; a.why = "The server ended the session.".into(); a.next = Some(Instant::now() + Duration::from_secs(20)); a.cfg.limit = Limit::Attempts; a.tries = 4; a.cfg.snooze = now() + 1800; a.napped.0 = 30; }
         "limited" => { a.view = View::Waiting; a.outage = true; a.why = "The server could not be reached.".into(); a.next = Some(Instant::now() + Duration::from_secs(20)); a.cfg.limit = Limit::Minutes; a.began = Some(Instant::now()); }
         "gave-up" => a.view = View::Failed("Could not reconnect", "The server could not be reached. The app stopped trying after 30 minutes.".into()),
-        "limits" => { a.page = Page::Settings; a.cfg.known = true; a.cfg.limit = Limit::Minutes; }
-        "limits-end" => { a.page = Page::Settings; a.cfg.known = true; a.cfg.limit = Limit::Attempts; a.cfg.snooze = now() + 1800; a.scroll = 1e5; a.update = update::sample(); }
+        "limits" => { a.page = Page::Settings; a.tab = 1; a.cfg.known = true; a.cfg.limit = Limit::Minutes; a.update = update::sample(); }
+        "notices" => { a.page = Page::Settings; a.tab = 2; }
+        "notices-off" => { a.page = Page::Settings; a.tab = 2; a.cfg.notify = false; }
+        "notices-snoozed" => { a.page = Page::Settings; a.tab = 2; a.cfg.snooze = now() + 1800; a.napped.0 = 30; }
+        "snoozed-naps" => { a.view = View::Waiting; a.outage = true; a.why = "The server ended the session.".into(); a.next = Some(Instant::now() + Duration::from_secs(20)); a.cfg.snooze = now() + 1800; a.napped.0 = 30; a.naps = true; }
+        "shortcuts" => { a.page = Page::Settings; a.tab = 3; a.cfg.shortcuts = true; }
+        "shortcuts-off" => { a.page = Page::Settings; a.tab = 3; }
+        "shortcuts-new" => { a.page = Page::Settings; a.tab = 3; a.cfg.shortcuts = true; a.rec = Some(1); a.taken[2] = true; }
+        "ask-close" => { a.view = View::Connected; a.question(false); }
+        "ask-quit" => { a.view = View::Connected; a.question(true); }
+        "ask-idle" => a.question(true),
+        "naps" => { a.view = View::Waiting; a.outage = true; a.why = "The server could not be reached.".into(); a.next = Some(Instant::now() + Duration::from_secs(20)); a.naps = true; }
         "history-none" => { a.page = Page::Stats; a.history = true; a.past = Some(vec![]); }
         "history" | "history-end" | "history-two" => {
             a.page = Page::Stats;

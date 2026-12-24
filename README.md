@@ -17,12 +17,12 @@ and stops by itself about a minute after the connection ends. Remove it from Win
 
 ## Update
 
-The app asks GitHub whether this project has a newer release: when it starts, every three hours, and when you open its
-window if the last look was over an hour ago. A notice at the top of every page then offers it, and **Settings** shows
-it too. Nothing is downloaded until you choose **Update**. The installer must match the SHA-256 checksum GitHub lists for it, and Windows
-then asks for permission. The app stays open and shows the progress, then the new version takes its place. Updating
-interrupts an active connection, brings it back afterwards and keeps your settings.
-These checks can be switched off in **Settings**.
+The app asks GitHub whether this project has a newer release: when it starts, every three hours, when you open
+**Settings**, and when you open its window if the last look was over an hour ago. A notice at the top of every page then
+offers it, and **Settings** shows it too. Nothing is downloaded until you choose **Update**. The installer must match
+the SHA-256 checksum GitHub lists for it, and Windows then asks for permission. The app stays open and shows the
+progress, then the new version takes its place. Updating interrupts an active connection, brings it back afterwards and
+keeps your settings. These checks can be switched off in **Settings**.
 
 Running a newer `VPN-Connect-Setup.exe` by hand works too. VPN Connect can stay open: setup closes it, opens it
 again afterwards and reconnects if the VPN was on. If a file
@@ -30,8 +30,22 @@ cannot be replaced, setup puts the old version back and offers to try again.
 
 ## Closing
 
-Closing or minimising the window leaves the app, and any connection, running in the tray. To quit, right-click the
-tray icon and choose **Quit**; that also disconnects.
+The first time you close the window, the app asks: **Keep running** leaves it, and any connection, in the tray next to
+the clock; **Disconnect and quit** ends both. It remembers your answer, and **Settings**, **General** changes it.
+Minimising puts the window on the taskbar as usual.
+
+To quit, use **Quit** in Settings, or right-click the tray icon. The app asks first, unless you tick
+**Don't ask again**; Settings can turn the question back on.
+
+The dot on the tray icon shows the state: green is connected, orange is connecting or reconnecting, red needs you. A
+grey icon means disconnected.
+
+## Keyboard shortcuts
+
+**Settings**, **Shortcuts** has keys that work in any program: connect or reconnect to the last VPN, disconnect, and quit.
+They are off until you switch them on, and start as Ctrl+Alt+F9, F10 and F11. Click one to choose other keys. The app
+refuses keys that another program holds or that type a character. A notification answers each shortcut, even when
+notifications are off.
 
 ## Staying connected
 
@@ -47,15 +61,18 @@ tray icon and choose **Quit**; that also disconnects.
 
 ## Notifications
 
-Windows notifications tell you when the VPN connects, disconnects, is lost or needs you. None appear while the app is
-in front. **Silent mode** in Settings keeps only the problems: a new sign-in, a failure, or a connection that has been
-down for 30 seconds. While Windows' own Do Not Disturb is on, they do not pop up: they wait in the notification list,
-which opens with a click on the clock. The tray icon also carries a red mark while the VPN is down and should not be.
+Small cards above the clock tell you when the VPN connects, disconnects, is lost or needs you. None appear while the app
+is in front. When the connection is lost, the card counts down to the next attempt and offers **Reconnect** and
+**Snooze**. Problems and updates are also kept in Windows' notification list, which opens with a click on the clock.
 
-**Snooze notifications** holds them back for a while: on the notification itself, in the tray menu, in Settings, or on
-the page while the app reconnects. If the connection drops three times within half an hour, the app says so once and then
-keeps quiet about it for half an hour by itself. If the VPN is still down after that, it tells you. A failure that needs
-you is always shown.
+**Settings**, **Notifications** switches the cards off or keeps **Only problems**: a new sign-in, a failure, or a
+connection that has been down for 30 seconds. While Windows' Do Not Disturb is on, or a program fills the screen, only
+answers to your own shortcuts appear.
+
+**Snooze** holds the cards back for 15, 30 or 45 minutes or an hour: on the card itself, in the tray menu, in Settings,
+or on the page while the app reconnects. If the connection drops three times within half an hour, the app says so once
+and then keeps quiet about it for half an hour by itself. If the VPN is still down after that, it tells you. A failure
+that needs you is always shown.
 
 ## History
 
@@ -137,6 +154,6 @@ stays in a file on your PC. The app contacts:
   organisation's logo from it. The page is shown by
   Microsoft Edge WebView2, a part of Windows that may contact Microsoft by itself, for example to check for dangerous
   sites. [Microsoft's privacy statement](https://privacy.microsoft.com/privacystatement) applies;
-- GitHub, when the app starts or opens and every three hours, to ask whether there is a newer version. This can be switched off in **Settings**.
+- GitHub, when the app starts, every three hours, and when you open its window or **Settings**, to ask whether there is a newer version. This can be switched off in **Settings**.
   [GitHub's privacy statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement)
   applies.

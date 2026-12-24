@@ -152,7 +152,9 @@ unsafe fn link(dir: &Path) -> Result<()> {
     l.SetPath(PCWSTR(wide(&dir.join("vpn-connect.exe").display().to_string()).as_ptr()))?;
     l.SetWorkingDirectory(PCWSTR(wide(&dir.display().to_string()).as_ptr()))?;
     l.SetDescription(w!("Connect to a GlobalProtect VPN"))?;
-    l.cast::<IPersistFile>()?.Save(PCWSTR(wide(&shortcut().display().to_string()).as_ptr()), true)
+    l.cast::<IPersistFile>()?.Save(PCWSTR(wide(&shortcut().display().to_string()).as_ptr()), true)?;
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None); // a new icon shows at once, not the remembered one
+    Ok(())
 }
 unsafe fn register(dir: &Path) -> Result<()> {
     let mut k = HKEY::default();

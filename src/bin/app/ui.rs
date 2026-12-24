@@ -1,21 +1,24 @@
 //! All pages. Sizes and colours are the design's own numbers.
-use crate::{amount, history, update::State, config::{Limit, Path}, edit::Edit, gfx::*, motion::{Motion, ALL, K}, App, View};
+use crate::{amount, history, update::State, config::{Close, Limit, Path}, edit::Edit, gfx::*, motion::{Motion, ALL, K}, App, View};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Page { Connect, Servers, Stats, Log, Settings }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Id { Nav(Page), Min, Max, Close, Primary, Now, Pick, External, Paste, UsePaste, Server(usize), Remove, Account(usize), DropAccount(usize), AddAccount, PathSel(Path), Pin, Draft, Save, Add, Toggle(u8), Forget, Update, News, Chart, LogBox, Tab(bool), Wipe, Snooze, Limit(Limit), Less, More }
+pub enum Id { Nav(Page), Min, Max, Close, Primary, Now, Pick, External, Paste, UsePaste, Server(usize), Remove, Account(usize), DropAccount(usize), AddAccount, PathSel(Path), Pin, Draft, Save, Add, Toggle(u8), Forget, Update, News, Chart, LogBox, Tab(bool), Wipe, Snooze, Nap(u32), Limit(Limit), Less, More, Set(u8), Closing(Close), Quit, Example, Key(u8), Stay, Leave, Tick, Pop(u8, u8) }
 pub struct Hit { pub id: Id, pub r: R, pub tab: bool }
 
 const INK: C = rgb(0x171C20);
-const INK2: C = rgb(0x26313A);
+pub const INK2: C = rgb(0x26313A);
 const MUTED: C = rgb(0x3B454C);
-const PRI: C = rgb(0x00658E);
-const DEEP: C = rgb(0x003F5A);
+pub const PRI: C = rgb(0x00658E);
+pub const DEEP: C = rgb(0x003F5A);
+/// For what ends or deletes something
+const ROSE: C = rgb(0xFFDAD6);
+const WINE: C = rgb(0x8C1010);
 const NONE: C = C(0, 0.0);
 const CARD: f32 = 0.62;
 
-pub struct P<'a> { pub g: &'a Gfx, pub a: &'a App, pub hits: Vec<Hit>, pub w: f32, pub h: f32, pub max_scroll: f32, pub live: R }
+pub struct P<'a> { pub g: &'a Gfx, pub a: &'a App, pub hits: Vec<Hit>, pub w: f32, pub h: f32, pub max_scroll: f32, pub live: R, pub base: (f32, f32), pub drop: Option<R> }
 
 fn over(a: R, m: f32) -> R { a.inset(-m) }
 fn blend(a: C, b: C, k: f32) -> C {
@@ -23,7 +26,34 @@ fn blend(a: C, b: C, k: f32) -> C {
     C(f(16) | f(8) | f(0), a.1 + (b.1 - a.1) * k)
 }
 
+/// How long notifications can be snoozed, in minutes. 0 ends it, which only makes sense while it lasts.
+const NAPS: [(u32, &str); 5] = [(15, "15 minutes"), (30, "30 minutes"), (45, "45 minutes"), (60, "1 hour"), (0, "Turn on again")];
+/// How many of them a menu has
+pub fn naps(quiet: bool) -> usize { if quiet { 5 } else { 4 } }
+/// The time that was chosen, in words
+pub fn nap(minutes: u32, short: bool) -> String {
+    match minutes { 60 => "1 hour".into(), n if n % 60 == 0 => format!("{} hours", n / 60), n => format!("{n} {}", if short { "min" } else { "minutes" }) }
+}
+/// Where a menu opens: below its button, or above it if it would go past `bottom`.
+pub fn menu_at(a: R, bottom: f32, n: usize) -> R {
+    let h = n as f32 * 38.0 + 8.0;
+    r(a.x, if a.y + a.h + 4.0 + h <= bottom { a.y + a.h + 4.0 } else { a.y - 4.0 - h }, a.w.max(148.0), h)
+}
+pub fn menu(g: &Gfx, b: R, n: usize, chosen: u32, hot: impl Fn(Id) -> f32) -> Vec<(Id, R)> {
+    g.sheet(b, 10.0, 0xFFFFFF, 0xF1F8FC, false);
+    NAPS[..n].iter().enumerate().map(|(i, (n, t))| {
+        let a = r(b.x + 4.0, b.y + 4.0 + i as f32 * 38.0, b.w - 8.0, 38.0);
+        g.fill(a, 7.0, C(0xBFE2F4, hot(Id::Nap(*n))));
+        g.text(t, r(a.x + 12.0, a.y, a.w - 16.0, a.h), 14.0, F::Reg, INK, Al::L);
+        if *n > 0 && *n == chosen { g.svg("M1 5.5l4 4L13 1", a.x + a.w - 26.0, a.y + a.h / 2.0 - 5.0, 1.0, 1.8, PRI); }
+        (Id::Nap(*n), a)
+    }).collect()
+}
+pub fn chevron(g: &Gfx, a: R, ink: C) { g.svg("M1 1l4.5 4.5L10 1", a.x + a.w - 27.0, a.y + a.h / 2.0 - 2.5, 1.0, 1.7, ink); }
+
 impl P<'_> {
+    /// Everything on a page is drawn on top of how far the page itself has faded in.
+    fn dim(&self, k: f32) { self.g.enter(self.base.0 * k, self.base.1); }
     fn hit(&mut self, id: Id, r: R, tab: bool) { self.hits.push(Hit { id, r, tab }); }
     fn m(&self) -> &Motion { &self.a.motion }
     fn hot(&self, id: Id, r: R) -> f32 { self.m().num(K::Hover, Some(id), if self.a.hover == Some(id) { 1.0 } else { 0.0 }, 140.0, over(r, 4.0)) }
@@ -42,10 +72,9 @@ impl P<'_> {
         self.g.text(label, r, size, F::Med, ink, Al::Ce);
         self.hit(id, r, true);
     }
-    fn small(&mut self, id: Id, x: f32, y: f32, label: &str) -> R {
+    fn small(&mut self, id: Id, x: f32, y: f32, label: &str, red: bool) {
         let b = r(x, y, self.g.width(label, 14.0, F::Med).ceil() + 32.0, 44.0);
-        self.button(id, b, white(0.7), DEEP, label, 14.0);
-        b
+        self.button(id, b, if red { ROSE } else { white(0.7) }, if red { WINE } else { DEEP }, label, 14.0);
     }
     fn field(&mut self, id: Id, b: R, e: &Edit, hint: &str, bg: C) {
         self.g.fill(b, 8.0, bg);
@@ -76,7 +105,8 @@ impl P<'_> {
         let main = if self.a.split() { self.a.base_w } else { self.w };
         // A new page rises into place
         let e = self.m().since(self.a.turned, 260.0, r(84.0, 44.0, main - 84.0, self.h));
-        self.g.enter(e, (1.0 - e) * 14.0);
+        self.base = (e, (1.0 - e) * 14.0);
+        self.dim(1.0);
         match self.a.page {
             Page::Connect => self.connect(main, e),
             p => {
@@ -87,6 +117,68 @@ impl P<'_> {
         }
         self.g.enter(1.0, 0.0);
         if self.a.split() { self.panel(); }
+        let k = self.m().num(K::Drop, None, if self.a.naps && self.drop.is_some() { 1.0 } else { 0.0 }, 160.0, ALL);
+        if let Some(a) = self.drop.filter(|_| k > 0.0) {
+            self.g.enter(k, (k - 1.0) * 8.0);
+            let n = naps(self.a.snoozed().is_some());
+            let v = menu(self.g, menu_at(a, self.h - 8.0, n), n, self.a.chosen(), |id| self.hot(id, ALL));
+            if self.a.naps { for (id, b) in v { self.hit(id, b, true); } }
+            self.g.enter(1.0, 0.0);
+        }
+        self.ask(main);
+    }
+
+    /// The question before closing or quitting. Nothing below it can be clicked meanwhile.
+    fn ask(&mut self, main: f32) {
+        let k = self.m().num(K::Ask, None, if self.a.asking { 1.0 } else { 0.0 }, 200.0, ALL);
+        if k == 0.0 { return; }
+        if self.a.asking { self.hits.clear(); }
+        let on = self.a.wanted();
+        let host = &self.a.cfg.server().host;
+        let quit = if on { "Disconnect and quit" } else { "Quit" };
+        let (title, text, tick, stay) = if self.a.leaving { (
+            "Quit VPN Connect?",
+            match self.a.view { View::Connected => format!("This disconnects you from {host}."), _ if on => format!("This stops connecting to {host}."), _ => "Your shortcuts stop working until you open it.".into() },
+            "Don\u{2019}t ask again", "Cancel",
+        ) } else { (
+            "Keep VPN Connect running?",
+            format!("It stays next to the clock{}. Click its icon there to open it again.", if on { " and your VPN stays connected" } else { ", ready to connect" }),
+            "Remember my choice", "Keep running",
+        ) };
+        self.g.enter(k, 0.0);
+        self.g.fill(r(0.0, 0.0, self.w, self.h), 0.0, C(0x0B2A3A, 0.42));
+        self.g.enter(k, (1.0 - k) * 16.0);
+        let w = 372.0;
+        let th = self.g.para(&text, 0.0, 0.0, w - 48.0, 14.0, 20.0, F::Reg, None, Al::L);
+        let h = 24.0 + 28.0 + 8.0 + th + 10.0 + 44.0 + 10.0 + 44.0 + 20.0;
+        let (x, y) = (self.g.snap((main - w) / 2.0), self.g.snap((self.h - h) / 2.0));
+        self.g.sheet(r(x, y, w, h), 16.0, 0xF1F8FC, 0xDCEAF2, false);
+        self.g.text(title, r(x + 24.0, y + 24.0, w - 48.0, 28.0), 22.0, F::Reg, rgb(0x00344B), Al::L);
+        self.g.para(&text, x + 24.0, y + 60.0, w - 48.0, 14.0, 20.0, F::Reg, Some(INK2), Al::L);
+        let ty = y + 70.0 + th;
+        let b = r(x + 14.0, ty, self.g.width(tick, 14.0, F::Reg).ceil() + 54.0, 44.0);
+        self.state(Id::Tick, b, 8.0);
+        let t = self.on(Id::Tick, self.a.ticked, b);
+        let q = r(x + 24.0, ty + 12.0, 20.0, 20.0);
+        self.g.fill(q, 4.0, C(PRI.0, t));
+        self.g.ring(q, 4.0, 2.0, blend(rgb(0x56646E), PRI, t));
+        self.g.svg("M3 8l3.5 3.5L13 5", q.x + 2.0, q.y + 2.0, 1.0, 2.0, C(0xFFFFFF, t));
+        self.g.text(tick, r(x + 54.0, ty, w - 78.0, 44.0), 14.0, F::Reg, INK, Al::L);
+        let mut hits = vec![(Id::Tick, b)];
+        // The safe answer stands out only when it is the usual one
+        let mut bx = x + w - 24.0;
+        let mut all = [(Id::Stay, stay, if self.a.leaving { white(0.95) } else { PRI }, if self.a.leaving { DEEP } else { rgb(0xFFFFFF) }), (Id::Leave, quit, ROSE, WINE)];
+        if self.a.leaving { all.reverse(); }
+        for (id, name, bg, ink) in all {
+            let bw = self.g.width(name, 14.0, F::Med).ceil() + 32.0;
+            bx -= bw;
+            let b = r(bx, ty + 54.0, bw, 44.0);
+            self.button(id, b, bg, ink, name, 14.0);
+            hits.push((id, b));
+            bx -= 10.0;
+        }
+        if self.a.asking { self.hits.clear(); for (id, b) in hits { self.hit(id, b, true); } }
+        self.g.enter(1.0, 0.0);
     }
 
     fn rail(&mut self) {
@@ -275,9 +367,22 @@ impl P<'_> {
         }
         if let Some(t) = &count { self.g.text(t, r(x, y, w, 28.0), 20.0, F::Med, DEEP, Al::Ce); y += 40.0; }
         if hush {
-            let t = self.a.snoozed().map_or("Snooze notifications for 1 hour".into(), |t| format!("Snoozed until {}. Turn on", history::clock(t)));
-            let bw = self.g.width(&t, 14.0, F::Med) + 24.0;
-            self.button(Id::Snooze, r(cx - bw / 2.0, y, bw, 44.0), NONE, DEEP, &t, 14.0);
+            let quiet = self.a.snoozed();
+            let t = match (quiet, self.a.chosen()) {
+                (None, _) => "Snooze notifications".into(),
+                (Some(t), 0) => format!("Snoozed until {}", history::clock(t)),
+                (Some(t), n) => format!("Snoozed for {}, until {}", nap(n, false), history::clock(t)),
+            };
+            let more = 20.0;
+            let bw = self.g.width(&t, 14.0, F::Med).ceil() + 24.0 + more;
+            let b = r(cx - bw / 2.0, y, bw, 44.0);
+            self.button(Id::Snooze, b, NONE, DEEP, "", 14.0);
+            // The new words fade in
+            self.g.enter(shown * self.m().since(self.a.napped.1, 240.0, over(b, 4.0)), (1.0 - shown) * 14.0);
+            self.g.text(&t, r(b.x + 12.0, b.y, bw - 24.0 - more, 44.0), 14.0, F::Med, DEEP, Al::L);
+            chevron(self.g, r(b.x, b.y, bw + 4.0, 44.0), DEEP);
+            self.g.enter(shown, (1.0 - shown) * 14.0);
+            self.drop = Some(b);
         }
         let label = match v { View::Disconnected if none => "Add server", View::Disconnected => "Connect", View::Connected => "Disconnect", View::Disconnecting if self.a.updating => "Updating", View::Disconnecting => "Disconnecting", View::Failed(t, _) if *t == "Sign-in refused" => "Sign in again", View::Failed("Sign-in needed", _) => "Sign in", View::Failed(..) => "Try again", _ => "Cancel" };
         self.g.enter(shown, (1.0 - shown) * 14.0);
@@ -377,7 +482,7 @@ impl P<'_> {
                 self.g.text(if bad { "Trusted certificate: not a valid pin-sha256 value" } else { "Trusted certificate (optional)" }, r(ix, iy, iw, 20.0), 14.0, F::Reg, if bad { rgb(0x8C1010) } else { INK }, Al::L);
                 iy += 26.0;
                 self.field(Id::Pin, r(ix, iy, iw, 44.0), &self.a.pin, "pin-sha256:…", white(0.8));
-                if !locked { let b = r(ix - 12.0, iy + 48.0, 128.0, 44.0); self.button(Id::Remove, b, NONE, rgb(0x8C1010), "Remove server", 14.0); }
+                if !locked { let b = r(ix, iy + 52.0, 126.0, 36.0); self.button(Id::Remove, b, ROSE, WINE, "Remove server", 14.0); }
                 self.g.pop();
             }
             y += h + 8.0;
@@ -390,7 +495,7 @@ impl P<'_> {
         if self.a.adding {
             self.field(Id::Draft, r(x, y, w - 88.0, 44.0), &self.a.draft, "vpn.yourcompany.com", white(0.8));
             self.button(Id::Save, r(x + w - 80.0, y, 80.0, 44.0), PRI, rgb(0xFFFFFF), "Save", 14.0);
-        } else { self.small(Id::Add, x, y, "Add server"); }
+        } else { self.small(Id::Add, x, y, "Add server", false); }
         y += 44.0;
         if self.a.adding && self.a.draft_bad { self.g.text("That is not a valid server address.", r(x, y + 4.0, w, 20.0), 13.0, F::Reg, rgb(0x8C1010), Al::L); y += 24.0; }
         self.g.enter(e, (1.0 - e) * 14.0);
@@ -560,7 +665,7 @@ impl P<'_> {
             let sure = self.a.sure;
             let label = if sure { "Delete all past sessions?" } else { "Clear history" };
             let b = r(x, y, self.g.width(label, 14.0, F::Med).ceil() + 32.0, 44.0);
-            self.button(Id::Wipe, b, white(0.7), if sure { rgb(0x8C1010) } else { DEEP }, label, 14.0);
+            self.button(Id::Wipe, b, ROSE, WINE, label, 14.0);
             y += 44.0;
         }
         self.rolled(page, y);
@@ -596,53 +701,7 @@ impl P<'_> {
     fn settings(&mut self, x: f32, w: f32) {
         self.title(x, w, "Settings");
         let page = self.roll(Page::Settings, x, w);
-        let top = page.1;
-        let c = &self.a.cfg;
-        // The limit unfolds below its switch
-        let more = if !c.retry { 0.0 } else if c.limit == Limit::Always { 52.0 } else { 96.0 };
-        let more = self.m().num(K::Height, Some(Id::Toggle(3)), more, 260.0, ALL);
-        self.g.fill(r(x, top, w, 330.0 + more), 8.0, white(CARD));
-        let snooze = self.a.snoozed().map_or("Snooze notifications for 1 hour".into(), |t| format!("Notifications snoozed until {}", history::clock(t)));
-        let mut y = top + 4.0;
-        for (i, (name, on)) in [("Stay signed in to Microsoft", c.keep), ("Start with Windows", c.boot), ("Connect when the app opens", c.auto), ("Reconnect automatically", c.retry), ("Look for updates", c.updates), ("Silent mode (problems only)", c.silent), (&snooze, self.a.snoozed().is_some())].into_iter().enumerate() {
-            let id = Id::Toggle(i as u8);
-            self.g.text(name, r(x + 16.0, y, w - 90.0, 46.0), 14.0, F::Reg, INK, Al::L);
-            let t = r(x + w - 64.0, y + 9.0, 48.0, 28.0);
-            let k = self.on(id, on, t);
-            self.g.fill(t, 14.0, C(PRI.0, k));
-            if k < 1.0 { self.g.ring(t, 14.0, 2.0, blend(rgb(0x56646E), PRI, k)); }
-            self.g.circle(t.x + 14.0 + 20.0 * k, t.y + 14.0, 8.0, 0.0, blend(rgb(0x56646E), rgb(0xFFFFFF), k));
-            self.state(id, t, 14.0);
-            self.hit(id, r(x, y, w, 46.0), true);
-            y += 46.0;
-            if i == 3 {
-                if more > 0.0 {
-                    self.g.push(r(x, y, w, more));
-                    self.segments(r(x + 16.0, y, w - 32.0, 40.0), &[(Limit::Always, "Always"), (Limit::Minutes, "For a time"), (Limit::Attempts, "A few times")].map(|(l, n)| (Id::Limit(l), n, c.limit == l)));
-                    if c.limit != Limit::Always {
-                        let sy = y + 48.0;
-                        self.g.text("Stop trying after", r(x + 16.0, sy, 130.0, 40.0), 14.0, F::Reg, INK, Al::L);
-                        let v = amount(c.limit, if c.limit == Limit::Minutes { c.minutes } else { c.attempts });
-                        for (id, bx, d) in [(Id::Less, x + w - 188.0, "M1 6h10"), (Id::More, x + w - 56.0, "M1 6h10M6 1v10")] {
-                            let b = r(bx, sy, 40.0, 40.0);
-                            self.g.fill(b, 8.0, white(0.8));
-                            self.state(id, b, 8.0);
-                            self.g.svg(d, b.x + 14.0, b.y + 14.0, 1.0, 1.7, DEEP);
-                            self.hit(id, b, true);
-                        }
-                        self.g.text(&v, r(x + w - 148.0, sy, 92.0, 40.0), 14.0, F::Med, INK, Al::Ce);
-                    }
-                    self.g.pop();
-                }
-                y += more;
-            }
-        }
-        y = top + 342.0 + more;
-        let saved = c.saved().len();
-        if saved > 0 { self.small(Id::Forget, x, y, if saved > 1 { "Forget saved Microsoft sign-ins" } else { "Forget saved Microsoft sign-in" }); }
-        else { self.g.text("No saved Microsoft sign-in", r(x, y, w, 44.0), 14.0, F::Reg, INK2, Al::L); }
-        let below = y + 56.0;
-        // Version and updates
+        // Version and updates come first, so that a new one is seen at once
         let live = !matches!(self.a.view, View::Disconnected | View::Failed(..));
         let (text, button) = match &self.a.update {
             State::Unknown => (String::new(), "Check now"),
@@ -666,7 +725,9 @@ impl P<'_> {
             _ => None,
         };
         let room = self.m().num(K::Height, Some(Id::Update), if goal.is_some() { 14.0 } else { 0.0 }, 240.0, ALL);
-        let card = r(x, below, w, (th + 44.0).max(68.0) + room);
+        // What is below moves along when the text takes more room
+        let tall = self.m().num(K::Height, Some(Id::News), (th + 44.0).max(68.0), 240.0, ALL);
+        let card = r(x, page.1, w, tall + room);
         self.g.fill(card, 8.0, white(CARD));
         let y = card.y + (card.h - room - 20.0 - th) / 2.0;
         if let Some(goal) = goal {
@@ -681,7 +742,143 @@ impl P<'_> {
             let go = matches!(self.a.update, State::Available(_));
             self.button(Id::Update, r(x + w - 12.0 - bw, card.y + (card.h - 44.0) / 2.0, bw, 44.0), if go { PRI } else { white(0.7) }, if go { rgb(0xFFFFFF) } else { DEEP }, button, 14.0);
         }
-        self.rolled(page, card.y + card.h);
+        // The tabs, with a marker that glides to the open one
+        let ty = card.y + card.h + 10.0;
+        let names = ["General", "Connection", "Notifications", "Shortcuts"];
+        let ws = names.map(|n| self.g.width(n, 13.5, F::Med).ceil() + 12.0);
+        let gap = ((w - ws.iter().sum::<f32>()) / 3.0).min(28.0);
+        self.g.fill(r(x, ty + 38.0, w, 1.0), 0.0, C(0x004F71, 0.2));
+        let mut tx = x;
+        for (i, n) in names.into_iter().enumerate() {
+            let (b, cur) = (r(tx, ty + 1.0, ws[i], 34.0), self.a.tab as usize == i);
+            let id = Id::Set(i as u8);
+            self.state(id, b, 8.0);
+            self.g.text(n, b, 13.5, F::Med, blend(rgb(0x2C343A), rgb(0x004F71), self.on(id, cur, b)), Al::Ce);
+            self.hit(id, r(tx - 4.0, ty - 2.0, ws[i] + 8.0, 42.0), true);
+            if cur {
+                let all = r(x - 4.0, ty + 30.0, w + 8.0, 14.0);
+                let (mx, mw) = (self.m().num(K::Tab, None, tx - x + 4.0, 260.0, all), self.m().num(K::Tab, Some(Id::Set(0)), ws[i] - 8.0, 260.0, all));
+                self.g.fill_corners(r(x + mx, ty + 36.0, mw, 3.0), 3.0, [true, true, false, false], PRI);
+            }
+            tx += ws[i] + gap;
+        }
+        let top = ty + 50.0;
+        let e = self.m().since(self.a.tabbed, 220.0, r(x - 6.0, top - 6.0, w + 12.0, self.h));
+        let before = self.base;
+        self.base = (before.0 * e, before.1 + (1.0 - e) * 10.0);
+        self.dim(1.0);
+        let end = match self.a.tab { 0 => self.general(x, top, w), 1 => self.connection(x, top, w), 2 => self.notices(x, top, w), _ => self.shortcuts(x, top, w) };
+        self.base = before;
+        self.dim(1.0);
+        self.rolled(page, end);
+    }
+    /// A switch with its name, and a line below that explains it. Returns where the next row starts.
+    fn row(&mut self, n: u8, name: &str, sub: &str, on: bool, live: bool, x: f32, y: f32, w: f32) -> f32 {
+        let (id, h) = (Id::Toggle(n), if sub.is_empty() { 46.0 } else { 54.0 });
+        self.dim(if live { 1.0 } else { 0.45 });
+        self.g.text(name, r(x + 16.0, y + if sub.is_empty() { 13.0 } else { 8.0 }, w - 90.0, 20.0), 14.0, F::Reg, INK, Al::L);
+        if !sub.is_empty() { self.g.text(sub, r(x + 16.0, y + 27.0, w - 90.0, 18.0), 12.5, F::Reg, MUTED, Al::L); }
+        let t = r(x + w - 64.0, y + (h - 28.0) / 2.0, 48.0, 28.0);
+        let k = self.on(id, on, t);
+        self.g.fill(t, 14.0, C(PRI.0, k));
+        if k < 1.0 { self.g.ring(t, 14.0, 2.0, blend(rgb(0x56646E), PRI, k)); }
+        self.g.circle(t.x + 14.0 + 20.0 * k, t.y + 14.0, 8.0, 0.0, blend(rgb(0x56646E), rgb(0xFFFFFF), k));
+        if live { self.state(id, t, 14.0); self.hit(id, r(x, y, w, h), true); }
+        self.dim(1.0);
+        y + h
+    }
+    fn general(&mut self, x: f32, top: f32, w: f32) -> f32 {
+        let c = &self.a.cfg;
+        self.g.fill(r(x, top, w, 236.0), 8.0, white(CARD));
+        let mut y = self.row(1, "Start with Windows", "", c.boot, true, x, top + 4.0, w);
+        y = self.row(4, "Look for updates", "", c.updates, true, x, y, w);
+        self.g.text("When I close the window", r(x + 16.0, y, w - 32.0, 38.0), 14.0, F::Reg, INK, Al::L);
+        self.segments(r(x + 16.0, y + 38.0, w - 32.0, 40.0), &[(Close::Ask, "Ask"), (Close::Tray, "Keep in tray"), (Close::Quit, "Quit")].map(|(k, n)| (Id::Closing(k), n, c.close == k)));
+        self.row(8, "Ask before quitting", "", c.ask, true, x, y + 84.0, w);
+        self.small(Id::Quit, x, top + 248.0, "Quit VPN Connect", true);
+        top + 292.0
+    }
+    fn connection(&mut self, x: f32, top: f32, w: f32) -> f32 {
+        let c = &self.a.cfg;
+        // The limit unfolds below its switch
+        let more = if !c.retry { 0.0 } else if c.limit == Limit::Always { 52.0 } else { 96.0 };
+        let more = self.m().num(K::Height, Some(Id::Toggle(3)), more, 260.0, ALL);
+        self.g.fill(r(x, top, w, 146.0 + more), 8.0, white(CARD));
+        let mut y = self.row(0, "Stay signed in to Microsoft", "", c.keep, true, x, top + 4.0, w);
+        y = self.row(2, "Connect when the app opens", "", c.auto, true, x, y, w);
+        y = self.row(3, "Reconnect automatically", "", c.retry, true, x, y, w);
+        if more > 0.0 {
+            self.g.push(r(x, y, w, more));
+            self.segments(r(x + 16.0, y, w - 32.0, 40.0), &[(Limit::Always, "Always"), (Limit::Minutes, "For a time"), (Limit::Attempts, "A few times")].map(|(l, n)| (Id::Limit(l), n, c.limit == l)));
+            if c.limit != Limit::Always {
+                let sy = y + 48.0;
+                self.g.text("Stop trying after", r(x + 16.0, sy, 130.0, 40.0), 14.0, F::Reg, INK, Al::L);
+                let v = amount(c.limit, if c.limit == Limit::Minutes { c.minutes } else { c.attempts });
+                for (id, bx, d) in [(Id::Less, x + w - 188.0, "M1 6h10"), (Id::More, x + w - 56.0, "M1 6h10M6 1v10")] {
+                    let b = r(bx, sy, 40.0, 40.0);
+                    self.g.fill(b, 8.0, white(0.8));
+                    self.state(id, b, 8.0);
+                    self.g.svg(d, b.x + 14.0, b.y + 14.0, 1.0, 1.7, DEEP);
+                    self.hit(id, b, true);
+                }
+                self.g.text(&v, r(x + w - 148.0, sy, 92.0, 40.0), 14.0, F::Med, INK, Al::Ce);
+            }
+            self.g.pop();
+        }
+        let y = top + 158.0 + more;
+        let saved = c.saved().len();
+        if saved > 0 { self.small(Id::Forget, x, y, if saved > 1 { "Forget saved Microsoft sign-ins" } else { "Forget saved Microsoft sign-in" }, true); }
+        else { self.g.text("No saved Microsoft sign-in", r(x, y, w, 44.0), 14.0, F::Reg, INK2, Al::L); }
+        y + 44.0
+    }
+    fn notices(&mut self, x: f32, top: f32, w: f32) -> f32 {
+        let (c, quiet) = (&self.a.cfg, self.a.snoozed());
+        self.g.fill(r(x, top, w, 200.0), 8.0, white(CARD));
+        let mut y = self.row(7, "Show notifications", "", c.notify, true, x, top + 4.0, w);
+        y = self.row(5, "Only problems", "A lost connection, a failure or a sign-in", c.silent, c.notify, x, y, w);
+        self.dim(if c.notify { 1.0 } else { 0.45 });
+        self.g.text(&quiet.map_or("Snooze for".into(), |t| format!("Snoozed until {}", history::clock(t))), r(x + 16.0, y, w - 120.0, 44.0), 14.0, F::Reg, INK, Al::L);
+        if quiet.is_some() && c.notify {
+            let bw = self.g.width("Turn on", 14.0, F::Med).ceil() + 24.0;
+            self.button(Id::Nap(0), r(x + w - 4.0 - bw, y + 4.0, bw, 36.0), NONE, DEEP, "Turn on", 14.0);
+        }
+        let n = self.hits.len();
+        self.segments(r(x + 16.0, y + 44.0, w - 32.0, 40.0), &[(15, "15 min"), (30, "30 min"), (45, "45 min"), (60, "1 hour")].map(|(n, t)| (Id::Nap(n), t, n == self.a.chosen())));
+        if !c.notify { self.hits.truncate(n); }
+        self.dim(1.0);
+        self.small(Id::Example, x, top + 212.0, "Show an example", false);
+        top + 256.0
+    }
+    fn shortcuts(&mut self, x: f32, top: f32, w: f32) -> f32 {
+        let c = &self.a.cfg;
+        self.g.fill(r(x, top, w, 220.0), 8.0, white(CARD));
+        let mut y = self.row(9, "Keyboard shortcuts", "They work in every program", c.shortcuts, true, x, top + 4.0, w);
+        for (i, (name, sub)) in [("Connect", "To the server you chose last"), ("Disconnect", ""), ("Quit", "")].into_iter().enumerate() {
+            let (id, on, rec) = (Id::Key(i as u8), c.shortcuts, self.a.rec == Some(i));
+            let sub = if on && self.a.taken[i] { "Another program uses these keys" } else { sub };
+            self.dim(if on { 1.0 } else { 0.45 });
+            self.g.text(name, r(x + 16.0, y + if sub.is_empty() { 16.0 } else { 7.0 }, 180.0, 20.0), 14.0, F::Reg, INK, Al::L);
+            self.g.text(sub, r(x + 16.0, y + 26.0, 200.0, 18.0), 12.5, F::Reg, if on && self.a.taken[i] { WINE } else { MUTED }, Al::L);
+            let keys = if rec { vec!["Press the new keys".to_string()] } else { crate::keys::names(c.keys[i]) };
+            let ws: Vec<f32> = keys.iter().map(|k| self.g.width(k, 12.0, F::Med).ceil() + 14.0).collect();
+            let all = ws.iter().sum::<f32>() + 4.0 * (ws.len() - 1) as f32;
+            let b = r(x + w - 16.0 - all - 6.0, y + 8.0, all + 12.0, 36.0);
+            if on { self.state(id, b, 8.0); self.hit(id, b, true); }
+            let mut kx = b.x + 6.0;
+            for (k, kw) in keys.iter().zip(&ws) {
+                let q = r(kx, y + 13.0, *kw, 26.0);
+                self.g.fill(r(q.x - 1.0, q.y, q.w + 2.0, q.h + 2.0), 7.0, C(0x004F71, 0.14));
+                self.g.fill(q, 6.0, if rec { PRI } else { rgb(0xFFFFFF) });
+                self.g.text(k, q, 12.0, F::Med, if rec { rgb(0xFFFFFF) } else { rgb(0x00344B) }, Al::Ce);
+                kx += kw + 4.0;
+            }
+            self.dim(1.0);
+            y += 52.0;
+        }
+        let bad = !self.a.key_note.is_empty();
+        let note = if bad { &self.a.key_note } else if self.a.rec.is_some() { "At least two of Ctrl, Alt, Shift and Windows, plus one other key. Esc keeps the old ones." } else { "Click a shortcut to choose other keys." };
+        let h = self.g.para(note, x, top + 230.0, w, 13.0, 20.0, F::Reg, Some(if bad { WINE } else { INK2 }), Al::L);
+        top + 230.0 + h
     }
 }
 
