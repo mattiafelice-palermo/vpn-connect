@@ -92,6 +92,8 @@ pub fn post(m: Msg) {
 /// `at` runs from 0 to 1.
 struct Anim { from: RECT, to: RECT, last: Option<Instant>, at: f32, open: bool }
 
+/// What is about to be deleted, and the words to ask with
+pub struct Doubt { pub id: Id, pub title: &'static str, pub text: String, pub yes: &'static str }
 pub struct App {
     h: HWND,
     child: HWND,
@@ -193,6 +195,8 @@ pub struct App {
     /// The question before closing (or, with `leaving`, quitting) and its tick
     pub asking: bool,
     pub leaving: bool,
+    /// The same question before something is deleted
+    pub doubt: Option<Doubt>,
     pub ticked: bool,
     /// The snooze that was chosen, in minutes, and since when
     pub napped: (u32, Instant),
@@ -494,10 +498,31 @@ impl App {
         self.question(true);
     }
     fn question(&mut self, leaving: bool) {
-        (self.asking, self.leaving, self.ticked) = (true, leaving, !leaving);
+        (self.asking, self.leaving, self.ticked, self.doubt) = (true, leaving, !leaving, None);
         (self.focus, self.keys, self.naps) = (None, false, false);
         self.record(None);
         self.redraw();
+    }
+    /// Asks before deleting. The words stay as they are while the question fades out.
+    fn doubt(&mut self, id: Id) {
+        let s = self.cfg.server();
+        let (title, text, yes) = match id {
+            Id::Forget | Id::Toggle(_) => {
+                let n = self.cfg.saved().len();
+                let whose = if n > 1 { format!("This deletes the saved sign-ins of {n} accounts. ") } else { String::new() };
+                let more: &str = if id == Id::Forget { "You will sign in to Microsoft again the next time you connect." } else { "You will sign in to Microsoft every time you connect." };
+                (if n > 1 { "Forget your sign-ins?" } else { "Forget your sign-in?" }, whose + more, if id == Id::Forget { "Forget" } else { "Switch off" })
+            }
+            Id::Remove => ("Remove this server?", format!("{} leaves your list{}.", s.host, if s.accounts.iter().any(|a| a.id != 0) { ", with the saved sign-ins of its other accounts" } else { "" }), "Remove"),
+            Id::DropAccount(n) => {
+                let Some(a) = s.accounts.get(n) else { return };
+                let shared = self.cfg.servers.iter().flat_map(|s| &s.accounts).filter(|b| b.id == a.id).count() > 1;
+                ("Remove this account?", format!("{} leaves this server{}.", a.name(), if shared { "" } else { ", and its saved sign-in is deleted" }), "Remove")
+            }
+            _ => ("Clear history?", "This deletes the list of past sessions for good.".into(), "Clear"),
+        };
+        self.question(true);
+        self.doubt = Some(Doubt { id, title, text, yes });
     }
     /// Until when notifications are held back, by the person or by the app itself.
     pub fn quiet(&self) -> u64 { self.cfg.snooze.max(self.hush) }
@@ -970,7 +995,6 @@ impl App {
             let _ = GetWindowPlacement(self.h, &mut at);
             let _ = GetWindowRect(self.h, &mut r);
             if IsIconic(self.h).as_bool() { r = at.rcNormalPosition; }
-            if IsZoomed(self.h).as_bool() { r = at.rcNormalPosition; args.push("--max".into()); }
             args.push(format!("--at={},{},{},{}", r.left, r.top, r.right - r.left, r.bottom - r.top));
             if !IsWindowVisible(self.h).as_bool() { args.push("--tray".into()); }
             if self.was_on { args.push("--vpn-was-on".into()); }
@@ -1080,11 +1104,10 @@ impl App {
             // A minimised window is parked far outside the screen
             if IsIconic(self.h).as_bool() { now = self.placement().rcNormalPosition; }
         }
-        let fixed = unsafe { IsZoomed(self.h).as_bool() };
         let from = self.anim.take().map_or(now, |_| now);
         let to = if open {
             let w = self.size().0;
-            if fixed || w >= MIN.0 + PANEL { self.base_w = MIN.0; self.before = RECT::default(); now }
+            if w >= MIN.0 + PANEL { self.base_w = MIN.0; self.before = RECT::default(); now }
             else {
                 self.before = now;
                 self.base_w = w;
@@ -1093,7 +1116,7 @@ impl App {
                 let left = now.left.min(wa.right - width).max(wa.left);
                 RECT { left, right: left + width, ..now }
             }
-        } else if self.before.right > 0 && !fixed {
+        } else if self.before.right > 0 {
             // Back to the old size, wherever the window is now
             let w = self.before.right - self.before.left;
             let left = if now.left < self.before.left && now.right - now.left > w { self.before.left.min(now.right - w) } else { now.left };
@@ -1236,13 +1259,16 @@ impl App {
         let sure = std::mem::take(&mut self.sure);
         let naps = std::mem::take(&mut self.naps);
         if !matches!(id, Id::Key(_)) { self.record(None); }
+        // Whatever deletes something asks first
+        let deletes = match id { Id::Forget | Id::Remove | Id::DropAccount(_) | Id::Wipe => true, Id::Toggle(0) => self.cfg.keep && !self.cfg.saved().is_empty(), _ => false };
+        if deletes && !sure { return self.doubt(id); }
         match id {
             Id::Nav(p) => { self.page = p; self.scroll = 0.0; self.chart_x = None; if p == Page::Stats { self.ticks = 0; } if p == Page::Settings && self.look(minute()) { self.update = update::State::Checking; } }
             Id::Pick => { self.page = Page::Servers; self.scroll = 0.0; }
             Id::Primary => match self.view { View::Disconnected | View::Failed(..) => self.connect(), _ => self.disconnect() },
             Id::Now => self.hurry(),
             Id::Tab(h) => { self.history = h; self.scroll = 0.0; self.chart_x = None; self.ticks = 0; self.turned = Instant::now(); }
-            Id::Wipe => if sure { history::clear(); self.past = Some(vec![]); self.scroll = 0.0; self.note("History deleted"); } else { self.sure = true },
+            Id::Wipe => { history::clear(); self.past = Some(vec![]); self.scroll = 0.0; self.note("History deleted"); }
             Id::Snooze => self.naps = !naps,
             Id::Nap(0) => self.snooze(0),
             Id::Nap(n) => self.nap(n),
@@ -1251,6 +1277,7 @@ impl App {
             Id::Key(i) => { let i = i as usize; self.record(if self.rec == Some(i) { None } else { Some(i) }) }
             Id::Example => { let mut p = Pop::new(pop::STATE, Look::Good, "This is a notification", "It closes by itself after a few seconds.", pop::usual()); p.acts = vec![("Got it", Act::Later)]; self.pop(p); }
             Id::Quit => self.leaving(),
+            Id::Icon => { self.note("Opening the taskbar page of Windows Settings"); #[cfg(not(feature = "demo"))] unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:taskbar"), None, None, SW_SHOWNORMAL); } }
             Id::Tick => { self.ticked ^= true; }
             Id::Stay => {
                 self.asking = false;
@@ -1261,6 +1288,12 @@ impl App {
             }
             Id::Leave => {
                 self.asking = false;
+                if let Some(id) = self.doubt.as_ref().map(|d| d.id) {
+                    // A connection may have started meanwhile, and then these are fixed
+                    if matches!(id, Id::Remove | Id::DropAccount(_)) && !matches!(self.view, View::Disconnected | View::Failed(..)) { return self.redraw(); }
+                    self.sure = true;
+                    return self.click(id);
+                }
                 if self.ticked { if self.leaving { self.cfg.ask = false; } else { self.cfg.close = Close::Quit; } self.cfg.save(); }
                 return self.quit();
             }
@@ -1323,7 +1356,6 @@ impl App {
             Id::Forget => if self.browser.is_none() { for id in self.cfg.saved() { browser::forget(id); } },
             Id::Min => { unsafe { let _ = ShowWindow(self.h, SW_MINIMIZE); } return self.slim(); }
             Id::Close => self.shut(),
-            Id::Max => unsafe { let _ = ShowWindow(self.h, if IsZoomed(self.h).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }); },
             Id::Paste | Id::Pin | Id::Draft | Id::Chart | Id::LogBox | Id::Pop(..) => {}
         }
         self.recall();
@@ -1356,7 +1388,7 @@ impl App {
         let h = self.h;
         if let Some(e) = self.field() { if e.key(k, h) { return self.edited(); } }
         match k {
-            VK_RETURN => match self.focus { Some(Id::Draft) => self.click(Id::Save), Some(Id::Paste) => self.click(Id::UsePaste), Some(Id::Pin) => {} Some(i) => self.click(i), None if self.asking => self.click(if self.leaving { Id::Leave } else { Id::Stay }), None => if self.page == Page::Connect && matches!(self.view, View::Disconnected | View::Failed(..)) { self.click(Id::Primary) } },
+            VK_RETURN => match self.focus { Some(Id::Draft) => self.click(Id::Save), Some(Id::Paste) => self.click(Id::UsePaste), Some(Id::Pin) => {} Some(i) => self.click(i), None if self.asking => self.click(if self.leaving && self.doubt.is_none() { Id::Leave } else { Id::Stay }), None => if self.page == Page::Connect && matches!(self.view, View::Disconnected | View::Failed(..)) { self.click(Id::Primary) } },
             VK_SPACE => if let Some(i) = self.focus.filter(|i| !matches!(i, Id::Draft | Id::Paste | Id::Pin)) { self.click(i) },
             VK_ESCAPE => { (self.asking, self.naps) = (false, false); if self.adding { self.adding = false; } self.focus = None; self.redraw(); }
             VK_UP => self.wheel(40.0),
@@ -1494,14 +1526,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match m {
             WM_NCCALCSIZE if w.0 != 0 => {
-                // The whole window is ours; a maximised one still hangs over the screen edge by its border
-                if IsZoomed(h).as_bool() {
-                    let p = &mut *(l.0 as *mut NCCALCSIZE_PARAMS);
-                    let d = GetDpiForWindow(h);
-                    let b = GetSystemMetricsForDpi(SM_CXSIZEFRAME, d) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, d);
-                    let r = &mut p.rgrc[0];
-                    r.left += b; r.right -= b; r.top += b; r.bottom -= b;
-                }
+                // The whole window is ours
                 zero
             }
             WM_NCHITTEST => {
@@ -1519,15 +1544,12 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let _ = ScreenToClient(h, &mut p);
                 let (x, y) = (p.x as f32 / k, p.y as f32 / k);
                 match with(|a| a.at(x, y)).flatten() {
-                    Some(Id::Max) => LRESULT(HTMAXBUTTON as isize),
                     None if y < 52.0 => LRESULT(HTCAPTION as isize),
                     _ => LRESULT(HTCLIENT as isize),
                 }
             }
-            WM_NCMOUSEMOVE => { with(|a| a.set_hover((w.0 as u32 == HTMAXBUTTON).then_some(Id::Max))); let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_NONCLIENT, hwndTrack: h, dwHoverTime: 0 }; let _ = TrackMouseEvent(&mut t); DefWindowProcW(h, m, w, l) }
+            WM_NCMOUSEMOVE => { with(|a| a.set_hover(None)); let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_NONCLIENT, hwndTrack: h, dwHoverTime: 0 }; let _ = TrackMouseEvent(&mut t); DefWindowProcW(h, m, w, l) }
             WM_NCMOUSELEAVE | WM_MOUSELEAVE => { with(|a| { a.set_hover(None); if a.chart_x.take().is_some() { a.redraw(); } }); zero }
-            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if w.0 as u32 == HTMAXBUTTON => zero,
-            WM_NCLBUTTONUP if w.0 as u32 == HTMAXBUTTON => { with(|a| a.click(Id::Max)); zero }
             // Keeps the glass when another window is active
             WM_NCACTIVATE => DefWindowProcW(h, m, WPARAM(1), LPARAM(-1)),
             WM_GETMINMAXINFO => {
@@ -1546,6 +1568,8 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 if !done { let _ = InvalidateRect(Some(h), None, false); }
                 zero
             }
+            // The pages are made for a small window, so it never fills the screen, whoever asks for it
+            WM_SIZE if w.0 == SIZE_MAXIMIZED as usize => { let _ = PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0)); zero }
             // Minimised from the taskbar or a Windows shortcut, and back
             WM_SIZE if w.0 == SIZE_MINIMIZED as usize => { with(|a| a.slim()); zero }
             WM_SIZE => { with(|a| if a.asleep && a.visible() { a.seen(); }); with(|a| if a.anim.is_none() { if a.open { a.layout_child(); } a.redraw(); }); zero }
@@ -1685,7 +1709,7 @@ fn main() -> Result<()> {
         RegisterClassExW(&WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(proc), hInstance: i, lpszClassName: class, hIcon: icon(1, 32), hIconSm: icon(1, 16), hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() });
         pop::register(i);
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(child_proc), hInstance: i, lpszClassName: w!("VpnConnectPage"), hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0), ..Default::default() });
-        let h = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("VPN Connect"), WS_OVERLAPPEDWINDOW & !WS_SYSMENU | WS_CLIPCHILDREN, CW_USEDEFAULT, 0, 480, 600, None, None, Some(i), None)?;
+        let h = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("VPN Connect"), WS_OVERLAPPEDWINDOW & !WS_SYSMENU & !WS_MAXIMIZEBOX | WS_CLIPCHILDREN, CW_USEDEFAULT, 0, 480, 600, None, None, Some(i), None)?;
         WND.store(h.0 as isize, SeqCst);
         let k = scale(h);
         let wa = work_area(h);
@@ -1701,7 +1725,7 @@ fn main() -> Result<()> {
             h, child, menu, gfx: None, page: Page::Connect, view: View::Disconnected, hover: None, down: None, focus: None, keys: false, scroll: 0.0, max_scroll: 0.0,
             paste: Edit { secret: true, ..Default::default() }, pin: Edit::default(), draft: Edit::default(), draft_bad: false, adding: false, external: false, page_host: String::new(),
             base_w: MIN.0, open: false, before: RECT::default(), anim: None, hits: vec![], status: Status::default(), speed: VecDeque::new(), motion: Motion::new(), born: Instant::now(), turned: Instant::now(), headed: Instant::now(), said: Instant::now(), moved: Instant::now(), drawn: Page::Connect, live: R::default(), sample: Default::default(), last: None, latency: None, ticks: 0,
-            log: VecDeque::new(), chart_x: None, gen: 0, stage: Stage::Gateway, gateway: String::new(), start: None, browser: None, loaded: false, link: None, quitting: false, want: false, auto: false, tries: 0, began: None, drops: vec![], hush: 0, session: None, past: None, history: false, sure: false, outage: false, lost: false, told: false, online: true, base: None, place: None, cut: false, renewing: false, why: String::new(), next: None, pause: None, update: update::State::Unknown, updating: false, was_on: false, looked: 0, tray_on: None, rested: Instant::now(), asleep: false, pops: None, asked: false, asking: false, leaving: false, ticked: false, napped: (0, Instant::now()), naps: false, tab: 0, tabbed: Instant::now(), rec: None, taken: [false; 3], key_note: String::new(), cfg,
+            log: VecDeque::new(), chart_x: None, gen: 0, stage: Stage::Gateway, gateway: String::new(), start: None, browser: None, loaded: false, link: None, quitting: false, want: false, auto: false, tries: 0, began: None, drops: vec![], hush: 0, session: None, past: None, history: false, sure: false, outage: false, lost: false, told: false, online: true, base: None, place: None, cut: false, renewing: false, why: String::new(), next: None, pause: None, update: update::State::Unknown, updating: false, was_on: false, looked: 0, tray_on: None, rested: Instant::now(), asleep: false, pops: None, asked: false, asking: false, leaving: false, doubt: None, ticked: false, napped: (0, Instant::now()), naps: false, tab: 0, tabbed: Instant::now(), rec: None, taken: [false; 3], key_note: String::new(), cfg,
         };
         let pin = app.cfg.server().pin.clone();
         app.pin.set(&pin);
@@ -1732,7 +1756,7 @@ fn main() -> Result<()> {
         }
         if has("--tray") { with(|a| a.slim()); }
         else {
-            let _ = ShowWindow(h, if has("--max") { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
+            let _ = ShowWindow(h, SW_SHOWNORMAL);
             // Windows' permission prompt took the focus away, so this would open behind other windows. Whoever asked for the update wants to see it.
             if from.is_some() { with(|a| a.lift()); }
         }
@@ -1816,6 +1840,9 @@ fn demo(a: &mut App) {
         "ask-close" => { a.view = View::Connected; a.question(false); }
         "ask-quit" => { a.view = View::Connected; a.question(true); }
         "ask-idle" => a.question(true),
+        "ask-forget" => { a.page = Page::Settings; a.tab = 1; a.cfg.known = true; a.doubt(Id::Forget); }
+        "ask-remove" => { a.page = Page::Servers; a.doubt(Id::Remove); }
+        "ask-clear" => { a.page = Page::Stats; a.history = true; a.doubt(Id::Wipe); }
         "naps" => { a.view = View::Waiting; a.outage = true; a.why = "The server could not be reached.".into(); a.next = Some(Instant::now() + Duration::from_secs(20)); a.naps = true; }
         "history-none" => { a.page = Page::Stats; a.history = true; a.past = Some(vec![]); }
         "history" | "history-end" | "history-two" => {

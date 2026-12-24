@@ -38,7 +38,8 @@ To quit, use **Quit** in Settings, or right-click the tray icon. The app asks fi
 **Don't ask again**; Settings can turn the question back on.
 
 The dot on the tray icon shows the state: green is connected, orange is connecting or reconnecting, red needs you. A
-grey icon means disconnected.
+grey icon means disconnected. Windows hides new icons behind the **^** arrow next to the clock. **Keep the icon visible**
+in Settings opens the page of Windows Settings that changes this.
 
 ## Keyboard shortcuts
 

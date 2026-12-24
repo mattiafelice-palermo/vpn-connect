@@ -4,7 +4,7 @@ use crate::{amount, history, update::State, config::{Close, Limit, Path}, edit::
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Page { Connect, Servers, Stats, Log, Settings }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Id { Nav(Page), Min, Max, Close, Primary, Now, Pick, External, Paste, UsePaste, Server(usize), Remove, Account(usize), DropAccount(usize), AddAccount, PathSel(Path), Pin, Draft, Save, Add, Toggle(u8), Forget, Update, News, Chart, LogBox, Tab(bool), Wipe, Snooze, Nap(u32), Limit(Limit), Less, More, Set(u8), Closing(Close), Quit, Example, Key(u8), Stay, Leave, Tick, Pop(u8, u8) }
+pub enum Id { Nav(Page), Min, Icon, Close, Primary, Now, Pick, External, Paste, UsePaste, Server(usize), Remove, Account(usize), DropAccount(usize), AddAccount, PathSel(Path), Pin, Draft, Save, Add, Toggle(u8), Forget, Update, News, Chart, LogBox, Tab(bool), Wipe, Snooze, Nap(u32), Limit(Limit), Less, More, Set(u8), Closing(Close), Quit, Example, Key(u8), Stay, Leave, Tick, Pop(u8, u8) }
 pub struct Hit { pub id: Id, pub r: R, pub tab: bool }
 
 const INK: C = rgb(0x171C20);
@@ -135,8 +135,8 @@ impl P<'_> {
         if self.a.asking { self.hits.clear(); }
         let on = self.a.wanted();
         let host = &self.a.cfg.server().host;
-        let quit = if on { "Disconnect and quit" } else { "Quit" };
-        let (title, text, tick, stay) = if self.a.leaving { (
+        let mut quit = if on { "Disconnect and quit" } else { "Quit" };
+        let (title, text, tick, stay) = if let Some(d) = &self.a.doubt { quit = d.yes; (d.title, d.text.clone(), "", "Cancel") } else if self.a.leaving { (
             "Quit VPN Connect?",
             match self.a.view { View::Connected => format!("This disconnects you from {host}."), _ if on => format!("This stops connecting to {host}."), _ => "Your shortcuts stop working until you open it.".into() },
             "Don\u{2019}t ask again", "Cancel",
@@ -150,21 +150,25 @@ impl P<'_> {
         self.g.enter(k, (1.0 - k) * 16.0);
         let w = 372.0;
         let th = self.g.para(&text, 0.0, 0.0, w - 48.0, 14.0, 20.0, F::Reg, None, Al::L);
-        let h = 24.0 + 28.0 + 8.0 + th + 10.0 + 44.0 + 10.0 + 44.0 + 20.0;
+        let gap = if tick.is_empty() { 24.0 } else { 64.0 };
+        let h = 24.0 + 28.0 + 8.0 + th + gap + 44.0 + 20.0;
         let (x, y) = (self.g.snap((main - w) / 2.0), self.g.snap((self.h - h) / 2.0));
         self.g.sheet(r(x, y, w, h), 16.0, 0xF1F8FC, 0xDCEAF2, false);
         self.g.text(title, r(x + 24.0, y + 24.0, w - 48.0, 28.0), 22.0, F::Reg, rgb(0x00344B), Al::L);
         self.g.para(&text, x + 24.0, y + 60.0, w - 48.0, 14.0, 20.0, F::Reg, Some(INK2), Al::L);
         let ty = y + 70.0 + th;
-        let b = r(x + 14.0, ty, self.g.width(tick, 14.0, F::Reg).ceil() + 54.0, 44.0);
-        self.state(Id::Tick, b, 8.0);
-        let t = self.on(Id::Tick, self.a.ticked, b);
-        let q = r(x + 24.0, ty + 12.0, 20.0, 20.0);
-        self.g.fill(q, 4.0, C(PRI.0, t));
-        self.g.ring(q, 4.0, 2.0, blend(rgb(0x56646E), PRI, t));
-        self.g.svg("M3 8l3.5 3.5L13 5", q.x + 2.0, q.y + 2.0, 1.0, 2.0, C(0xFFFFFF, t));
-        self.g.text(tick, r(x + 54.0, ty, w - 78.0, 44.0), 14.0, F::Reg, INK, Al::L);
-        let mut hits = vec![(Id::Tick, b)];
+        let mut hits = vec![];
+        if !tick.is_empty() {
+            let b = r(x + 14.0, ty, self.g.width(tick, 14.0, F::Reg).ceil() + 54.0, 44.0);
+            self.state(Id::Tick, b, 8.0);
+            let t = self.on(Id::Tick, self.a.ticked, b);
+            let q = r(x + 24.0, ty + 12.0, 20.0, 20.0);
+            self.g.fill(q, 4.0, C(PRI.0, t));
+            self.g.ring(q, 4.0, 2.0, blend(rgb(0x56646E), PRI, t));
+            self.g.svg("M3 8l3.5 3.5L13 5", q.x + 2.0, q.y + 2.0, 1.0, 2.0, C(0xFFFFFF, t));
+            self.g.text(tick, r(x + 54.0, ty, w - 78.0, 44.0), 14.0, F::Reg, INK, Al::L);
+            hits.push((Id::Tick, b));
+        }
         // The safe answer stands out only when it is the usual one
         let mut bx = x + w - 24.0;
         let mut all = [(Id::Stay, stay, if self.a.leaving { white(0.95) } else { PRI }, if self.a.leaving { DEEP } else { rgb(0xFFFFFF) }), (Id::Leave, quit, ROSE, WINE)];
@@ -172,7 +176,7 @@ impl P<'_> {
         for (id, name, bg, ink) in all {
             let bw = self.g.width(name, 14.0, F::Med).ceil() + 32.0;
             bx -= bw;
-            let b = r(bx, ty + 54.0, bw, 44.0);
+            let b = r(bx, y + 60.0 + th + gap, bw, 44.0);
             self.button(id, b, bg, ink, name, 14.0);
             hits.push((id, b));
             bx -= 10.0;
@@ -214,7 +218,7 @@ impl P<'_> {
 
     fn caption(&mut self) {
         let x = self.w - 128.0;
-        for (id, cx, d) in [(Id::Min, 19.5, "M14 22h11"), (Id::Max, 62.0, "M57 17h10v10H57z"), (Id::Close, 104.0, "M99 17l10 10M109 17L99 27")] {
+        for (id, cx, d) in [(Id::Min, 62.0, "M56.5 22h11"), (Id::Close, 104.0, "M99 17l10 10M109 17L99 27")] {
             let b = r(x + cx - 20.0, 8.0, 40.0, 36.0);
             let hot = self.hot(id, b);
             self.g.fill(b, 8.0, if id == Id::Close { C(0xC42B1C, hot) } else { C(0x00283C, 0.08 * hot) });
@@ -233,7 +237,7 @@ impl P<'_> {
             _ => return,
         };
         let aw = if act.is_empty() { 0.0 } else { self.g.width(act, 13.0, F::Med).ceil() + 12.0 };
-        let room = self.w - 128.0 - 8.0 - 96.0 - 24.0 - aw;
+        let room = self.w - 86.0 - 8.0 - 96.0 - 24.0 - aw;
         let text = if self.g.width(&text, 13.0, F::Reg) > room { "New version".to_string() } else { text };
         let tw = self.g.width(&text, 13.0, F::Reg).ceil();
         let b = r(96.0, 10.0, tw + aw + 24.0, 32.0);
@@ -662,8 +666,7 @@ impl P<'_> {
         }
         if !past.is_empty() {
             y += 8.0;
-            let sure = self.a.sure;
-            let label = if sure { "Delete all past sessions?" } else { "Clear history" };
+            let label = "Clear history";
             let b = r(x, y, self.g.width(label, 14.0, F::Med).ceil() + 32.0, 44.0);
             self.button(Id::Wipe, b, ROSE, WINE, label, 14.0);
             y += 44.0;
@@ -795,7 +798,9 @@ impl P<'_> {
         self.g.text("When I close the window", r(x + 16.0, y, w - 32.0, 38.0), 14.0, F::Reg, INK, Al::L);
         self.segments(r(x + 16.0, y + 38.0, w - 32.0, 40.0), &[(Close::Ask, "Ask"), (Close::Tray, "Keep in tray"), (Close::Quit, "Quit")].map(|(k, n)| (Id::Closing(k), n, c.close == k)));
         self.row(8, "Ask before quitting", "", c.ask, true, x, y + 84.0, w);
-        self.small(Id::Quit, x, top + 248.0, "Quit VPN Connect", true);
+        let label = "Keep the icon visible";
+        self.small(Id::Icon, x, top + 248.0, label, false);
+        self.small(Id::Quit, x + self.g.width(label, 14.0, F::Med).ceil() + 42.0, top + 248.0, "Quit VPN Connect", true);
         top + 292.0
     }
     fn connection(&mut self, x: f32, top: f32, w: f32) -> f32 {
