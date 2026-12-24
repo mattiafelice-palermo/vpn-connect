@@ -13,7 +13,9 @@ const MUTED: C = rgb(0x3B454C);
 pub const PRI: C = rgb(0x00658E);
 pub const DEEP: C = rgb(0x003F5A);
 /// For what ends or deletes something
-const ROSE: C = rgb(0xFFDAD6);
+/// Words on buttons that end or delete something, and the fill of the last step before it happens
+const BERRY: C = rgb(0x9A2B3A);
+const DANGER: C = rgb(0x9A3A48);
 const WINE: C = rgb(0x8C1010);
 const NONE: C = C(0, 0.0);
 const CARD: f32 = 0.62;
@@ -74,7 +76,7 @@ impl P<'_> {
     }
     fn small(&mut self, id: Id, x: f32, y: f32, label: &str, red: bool) {
         let b = r(x, y, self.g.width(label, 14.0, F::Med).ceil() + 32.0, 44.0);
-        self.button(id, b, if red { ROSE } else { white(0.7) }, if red { WINE } else { DEEP }, label, 14.0);
+        self.button(id, b, white(0.7), if red { BERRY } else { DEEP }, label, 14.0);
     }
     fn field(&mut self, id: Id, b: R, e: &Edit, hint: &str, bg: C) {
         self.g.fill(b, 8.0, bg);
@@ -171,7 +173,7 @@ impl P<'_> {
         }
         // The safe answer stands out only when it is the usual one
         let mut bx = x + w - 24.0;
-        let mut all = [(Id::Stay, stay, if self.a.leaving { white(0.95) } else { PRI }, if self.a.leaving { DEEP } else { rgb(0xFFFFFF) }), (Id::Leave, quit, ROSE, WINE)];
+        let mut all = [(Id::Stay, stay, if self.a.leaving { white(0.95) } else { PRI }, if self.a.leaving { DEEP } else { rgb(0xFFFFFF) }), (Id::Leave, quit, if self.a.leaving { DANGER } else { white(0.95) }, if self.a.leaving { rgb(0xFFFFFF) } else { BERRY })];
         if self.a.leaving { all.reverse(); }
         for (id, name, bg, ink) in all {
             let bw = self.g.width(name, 14.0, F::Med).ceil() + 32.0;
@@ -486,7 +488,7 @@ impl P<'_> {
                 self.g.text(if bad { "Trusted certificate: not a valid pin-sha256 value" } else { "Trusted certificate (optional)" }, r(ix, iy, iw, 20.0), 14.0, F::Reg, if bad { rgb(0x8C1010) } else { INK }, Al::L);
                 iy += 26.0;
                 self.field(Id::Pin, r(ix, iy, iw, 44.0), &self.a.pin, "pin-sha256:…", white(0.8));
-                if !locked { let b = r(ix, iy + 52.0, 126.0, 36.0); self.button(Id::Remove, b, ROSE, WINE, "Remove server", 14.0); }
+                if !locked { let b = r(ix, iy + 52.0, 126.0, 36.0); self.button(Id::Remove, b, white(0.7), BERRY, "Remove server", 14.0); }
                 self.g.pop();
             }
             y += h + 8.0;
@@ -668,7 +670,7 @@ impl P<'_> {
             y += 8.0;
             let label = "Clear history";
             let b = r(x, y, self.g.width(label, 14.0, F::Med).ceil() + 32.0, 44.0);
-            self.button(Id::Wipe, b, ROSE, WINE, label, 14.0);
+            self.button(Id::Wipe, b, white(0.7), BERRY, label, 14.0);
             y += 44.0;
         }
         self.rolled(page, y);
