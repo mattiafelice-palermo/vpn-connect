@@ -23,12 +23,17 @@ impl Account {
     pub fn name(&self) -> &str { if !self.user.is_empty() { &self.user } else if self.id == 0 { "Default account" } else { "New account" } }
 }
 
+/// How long to keep reconnecting
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum Limit { #[default] Always, Minutes, Attempts }
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
-pub struct Config { pub servers: Vec<Server>, pub selected: usize, pub keep: bool, pub boot: bool, pub known: bool, pub updates: bool, pub checked: u64, pub auto: bool, pub retry: bool, pub silent: bool, pub offered: String }
+pub struct Config { pub servers: Vec<Server>, pub selected: usize, pub keep: bool, pub boot: bool, pub known: bool, pub updates: bool, pub checked: u64, pub auto: bool, pub retry: bool, pub silent: bool, pub offered: String, pub limit: Limit, pub minutes: u32, pub attempts: u32, pub snooze: u64 }
 impl Default for Config {
     fn default() -> Self {
-        Config { servers: vec![], selected: 0, keep: true, boot: false, known: false, updates: true, checked: 0, auto: false, retry: true, silent: false, offered: String::new() }
+        Config { servers: vec![], selected: 0, keep: true, boot: false, known: false, updates: true, checked: 0, auto: false, retry: true, silent: false, offered: String::new(), limit: Limit::Always, minutes: 30, attempts: 10, snooze: 0 }
     }
 }
 

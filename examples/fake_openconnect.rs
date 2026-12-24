@@ -14,7 +14,7 @@ fn main() {
     if args.iter().any(|a| a == "--user=refused") { eprintln!("Authentication failure: Invalid username or password"); eprintln!("Failed to complete authentication"); std::process::exit(2); }
     say("Connected to HTTPS on vpn.example.com with ciphersuite (TLS1.2)-(ECDHE-SECP256R1)-(RSA-SHA256)-(AES-256-GCM)");
     say("ESP session established with server");
-    say("Configured as 10.20.30.40, with SSL disconnected and ESP established");
+    say(&format!("Configured as {}, with SSL disconnected and ESP established", std::env::var("FAKE_ADDRESS").unwrap_or("10.20.30.40".into())));
     say("Using Wintun device 'VPN Connect', index 42");
     let early = args.iter().any(|a| a == "--user=early");
     if early || args.iter().any(|a| a == "--user=retry") {
@@ -25,5 +25,6 @@ fn main() {
         let _ = writeln!(f, "Connection restored");
     }
     let t = std::time::Instant::now(); while !STOP.load(SeqCst) { sleep(Duration::from_millis(20)); if args.iter().any(|a| a == "--user=dropped") && t.elapsed().as_millis() > 3000 { eprintln!("Session terminated by server"); std::process::exit(1); } }
+    if args.iter().any(|a| a == "--user=slow") { sleep(Duration::from_secs(5)); }
     say("Logout successful."); say("User cancelled (SIGINT/SIGTERM); exiting.");
 }

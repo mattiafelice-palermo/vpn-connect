@@ -166,7 +166,7 @@ fn script_running(parent: u32) -> bool {
 }
 fn has_address(a: &str) -> bool {
     #[cfg(feature = "demo")]
-    if std::env::var_os("VPN_CONNECT_FAKE").is_some() { return true; }
+    if let Some(f) = std::env::var_os("VPN_CONNECT_FAKE") { return f != "no-address"; }
     let Ok(a) = a.parse::<std::net::Ipv4Addr>() else { return false };
     unsafe {
         let mut t = std::ptr::null_mut();

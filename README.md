@@ -36,8 +36,10 @@ tray icon and choose **Quit**; that also disconnects.
 
 - **Reconnect automatically** (on by default): after a lost network, a change of Wi-Fi or a long sleep, the app signs in
   again with your saved sign-in and restores the connection. It waits while there is no network. **Try again now** skips the
-  countdown. **Cancel**,
-  **Disconnect** and **Quit** stop it.
+  countdown. **Cancel**, **Disconnect** and **Quit** stop it.
+- Under that switch you choose for how long it tries: **Always**, **For a time** (5 minutes to 8 hours) or **A few times**
+  (3 to 100 attempts). Then it stops and says so. Without a network neither runs out, and a new network, waking the PC or
+  **Try again now** starts afresh.
 - **Connect when the app opens**: together with **Start with Windows**, the VPN comes up after you sign in to the PC.
 - If Microsoft wants you to sign in again, a notification says so. No window opens by itself.
 
@@ -47,6 +49,16 @@ Windows notifications tell you when the VPN connects, disconnects, is lost or ne
 in front. **Silent mode** in Settings keeps only the problems: a new sign-in, a failure, or a connection that has been
 down for 30 seconds. Windows' own Do Not Disturb can still hold them
 back, so the tray icon also carries a red mark while the VPN is down and should not be.
+
+**Snooze notifications** holds them back for a while: in the tray menu, in Settings, or on the page while the app
+reconnects. If the connection drops three times within half an hour, the app says so once and then keeps quiet about it
+for half an hour by itself. If the VPN is still down after that, it tells you. A failure that needs you is always shown.
+
+## History
+
+**Stats**, **History** lists your sessions: start and end, duration, data received and sent, and how each one ended, with
+totals for the last 30 days. It keeps the latest 1,000. If a connection breaks, the last half minute of data may be
+missing. **Clear history** deletes the list.
 
 ## Several accounts
 
@@ -73,7 +85,7 @@ If something fails, **Log** shows every step. Sign-in cookies and links are neve
 
 The one-time cookie goes from the app to the service over a local pipe and to openconnect on its standard input,
 never on a command line or to disk. Quitting the app, or a crash, ends the tunnel within about 10 seconds.
-Settings, the saved sign-in and the logo are in `%LOCALAPPDATA%\VPN Connect`.
+Settings, the saved sign-in, the history and the logo are in `%LOCALAPPDATA%\VPN Connect`.
 
 ## Limits
 
@@ -113,7 +125,8 @@ Changes from anyone else are reviewed before they are accepted.
 
 ## Privacy policy
 
-VPN Connect collects no usage data, and its developer receives nothing from it. It contacts:
+VPN Connect sends no usage data to anyone, and its developer receives nothing from it. The history of your sessions
+stays in a file on your PC. The app contacts:
 
 - the VPN server you enter, to sign in and connect;
 - your VPN's own DNS server, to measure the latency shown under **Stats**, only while that page is open;

@@ -5,6 +5,7 @@ mod config;
 mod edit;
 mod flow;
 mod gfx;
+mod history;
 mod http;
 mod link;
 mod motion;
@@ -14,10 +15,11 @@ mod ui;
 mod update;
 
 use browser::Browser;
-use config::Config;
+use config::{Config, Limit};
 use edit::Edit;
 use flow::{Fail, Ready, Stage};
 use gfx::{Gfx, R};
+use history::Session;
 use motion::{glide, Motion};
 use std::{cell::{Cell, RefCell}, collections::VecDeque, sync::{atomic::{AtomicIsize, Ordering::SeqCst}, Arc}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use ui::{Hit, Id, Page, P};
@@ -42,6 +44,8 @@ const T_QUIT: usize = 4;
 const T_UPDATE: usize = 5;
 const T_RETRY: usize = 6;
 const T_WARN: usize = 7;
+const T_QUIET: usize = 8;
+const T_COUNT: usize = 9;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum View { Disconnected, Checking, Signin, Connecting(u8), Connected, Waiting, Disconnecting, Failed(&'static str, String) }
@@ -130,6 +134,8 @@ pub struct App {
     gateway: String,
     start: Option<Start>,
     browser: Option<Browser>,
+    /// The sign-in page has loaded
+    loaded: bool,
     link: Option<Arc<Pipe>>,
     quitting: bool,
     /// The connection should be up: keep trying until the person says otherwise
@@ -137,6 +143,16 @@ pub struct App {
     /// This attempt was not started by the person
     auto: bool,
     tries: u32,
+    /// Since when it has been trying, for the limit in Settings
+    began: Option<Instant>,
+    /// When notifications about a lost connection came, and until when the app keeps quiet by itself
+    drops: Vec<u64>,
+    hush: u64,
+    session: Option<Session>,
+    /// Past sessions, only in memory while their page is in use
+    pub past: Option<Vec<Session>>,
+    pub history: bool,
+    pub sure: bool,
     /// Since the connection was last up: is it missing, was it up before, and does the person know
     outage: bool,
     lost: bool,
@@ -188,7 +204,14 @@ impl App {
     pub fn waiting(&self) -> String {
         if !self.online { return "Waiting for a network connection.".into(); }
         match self.next.map(|t| t.saturating_duration_since(Instant::now()).as_secs()) {
-            Some(s) if s > 1 => format!("{} Trying again in {s} seconds.", self.why),
+            Some(s) if s > 1 => {
+                let left = match (self.cfg.limit, self.began) {
+                    (Limit::Attempts, _) => format!(" This is attempt {} of {}.", self.tries.max(1), self.cfg.attempts),
+                    (Limit::Minutes, Some(t)) => format!(" The app stops trying at {}.", history::clock((now() + self.cfg.minutes as u64 * minute()).saturating_sub(t.elapsed().as_secs()))),
+                    _ => String::new(),
+                };
+                format!("{} Trying again in {s} seconds.{left}", self.why)
+            }
             _ => self.why.clone(),
         }
     }
@@ -225,6 +248,7 @@ impl App {
             self.latency = None;
             self.ticks = 0;
             self.sample = Default::default();
+            self.enter();
             if self.visible() { self.timer(T_TICK, 1000); }
         } else { self.stop(T_TICK); }
         self.tell(old);
@@ -238,9 +262,9 @@ impl App {
     fn tell(&mut self, old: View) {
         match self.view.clone() {
             // Whoever heard of the problem also hears that it is over
-            View::Connected => { let t = self.told; self.toast(if self.lost { "Connected again" } else { "Connected" }, &self.status.host.clone(), t); }
-            View::Failed(t, d) => self.toast(t, &d, true),
-            View::Disconnected if matches!(old, View::Connected | View::Disconnecting) => self.toast("Disconnected", "The VPN is off.", old == View::Connected),
+            View::Connected => { let t = self.told; let _ = self.toast(if self.lost { "Connected again" } else { "Connected" }, &self.status.host.clone(), t); }
+            View::Failed(t, d) => { self.toast(t, &d, true); }
+            View::Disconnected if matches!(old, View::Connected | View::Disconnecting) => { self.toast("Disconnected", "The VPN is off.", old == View::Connected); }
             View::Disconnected => {}
             View::Waiting if !self.outage => {
                 self.outage = true;
@@ -256,39 +280,133 @@ impl App {
     }
     fn warn(&mut self) {
         self.stop(T_WARN);
-        if !self.outage || self.told { return; }
+        // Once the quiet is over this comes back, if the VPN is still down
+        if !self.outage || self.told || self.quiet() > now() { return; }
+        if self.lost {
+            let (t, half) = (now(), 30 * minute());
+            self.drops.retain(|d| t.saturating_sub(*d) < half);
+            self.drops.push(t);
+            let n = self.drops.len();
+            if n >= 3 && self.toast("VPN keeps dropping", &format!("{n} times in half an hour. The app keeps reconnecting, but says nothing more about it until {}.", history::clock(t + half)), true) {
+                self.drops.clear();
+                self.hush = t + half;
+                return self.arm();
+            }
+        }
         self.told = true;
         let why = if self.online { self.why.clone() } else { "There is no network.".into() };
         self.toast(if self.lost { "VPN connection lost" } else { "VPN not connected yet" }, &format!("{why} The app keeps trying to connect."), true);
     }
     /// Nothing is shown while the app itself is in front, because it says the same.
-    fn toast(&mut self, title: &str, text: &str, problem: bool) {
-        if self.quitting || self.updating || self.cfg.silent && !problem || self.visible() && unsafe { GetForegroundWindow() } == self.h { return; }
+    fn toast(&mut self, title: &str, text: &str, problem: bool) -> bool {
+        // Snoozing holds back everything but the end of the attempts, which needs someone
+        if self.quitting || self.updating || self.cfg.silent && !problem || self.quiet() > now() && !matches!(self.view, View::Failed(..)) || self.visible() && unsafe { GetForegroundWindow() } == self.h { return false; }
         #[cfg(feature = "demo")]
         self.note(format!("TOAST {title} | {text}"));
         #[cfg(feature = "demo")]
-        if std::env::var_os("VPN_CONNECT_TOAST").is_none() { return; }
-        if !self.balloon(title, text, problem && !matches!(self.view, View::Connected)) { self.note("Windows did not take the notification"); }
+        if std::env::var_os("VPN_CONNECT_TOAST").is_none() { return true; }
+        let taken = self.balloon(title, text, problem && !matches!(self.view, View::Connected));
+        if !taken { self.note("Windows did not take the notification"); }
+        taken
+    }
+    /// Until when notifications are held back, by the person or by the app itself.
+    pub fn quiet(&self) -> u64 { self.cfg.snooze.max(self.hush) }
+    pub fn snoozed(&self) -> Option<u64> { Some(self.quiet()).filter(|t| *t > now()) }
+    fn arm(&self) { if let Some(t) = self.snoozed() { self.timer(T_QUIET, ((t - now()).min(86400 * 2) * 1000 + 500) as u32); } }
+    fn snooze(&mut self, until: u64) {
+        (self.cfg.snooze, self.hush) = (until, 0);
+        self.cfg.save();
+        self.note(if until > 0 { format!("Notifications snoozed until {}", history::clock(until)) } else { "Notifications are on again".into() });
+        if until > 0 { self.arm(); } else { self.awake(); }
+        self.redraw();
+    }
+    /// The quiet is over.
+    fn awake(&mut self) {
+        self.stop(T_QUIET);
+        if self.snoozed().is_some() { return self.arm(); }
+        if self.outage { self.warn(); }
+        self.redraw();
     }
     fn fail(&mut self, t: &'static str, d: impl Into<String>) {
         let d = d.into();
         self.close_browser();
+        self.leave(&d, true);
         self.note(format!("{t}: {d}"));
         // The service stops for the new version
         if self.updating { return self.go(View::Disconnected); }
         if self.want && !self.quitting && !matches!(t, "Sign-in refused" | "Sign-in needed") { return self.again(d); }
+        self.halt(t, d);
+    }
+    fn halt(&mut self, t: &'static str, d: String) {
         self.want = false;
         self.auto = false;
         self.page = Page::Connect;
         self.go(View::Failed(t, d));
     }
 
+    // ---- history ----
+    /// The connection is up: a new session, unless a short interruption just ended.
+    fn enter(&mut self) {
+        if self.session.is_some() { return; }
+        let start = if self.status.since > 0 { self.status.since } else { now() };
+        let s = Session { server: self.cfg.server().host.clone(), user: self.status.user.clone(), start, end: now(), day: history::day(start), ..Default::default() };
+        history::keep(&s);
+        self.session = Some(s);
+        self.timer(T_COUNT, 2000);
+    }
+    /// Windows forgets the figures together with the adapter, so they are noted as it goes.
+    fn count(&mut self) {
+        self.timer(T_COUNT, 30000);
+        let Some(s) = &mut self.session else { return self.stop(T_COUNT) };
+        if let Some(n) = stats::sample(&self.status.address, &self.sample, false) {
+            (s.rx, s.tx) = (s.rx.max(n.rx), s.tx.max(n.tx));
+            self.sample = n;
+        }
+        let t = now();
+        // Written every five minutes, in case the PC loses power
+        if t.saturating_sub(s.end) >= 300 { s.end = t; history::keep(s); }
+    }
+    fn leave(&mut self, how: &str, lost: bool) {
+        if self.session.is_none() { return; }
+        self.count();
+        self.stop(T_COUNT);
+        let Some(mut s) = self.session.take() else { return };
+        (s.end, s.how, s.lost) = (now(), how.into(), lost);
+        history::add(&s);
+        if let Some(v) = &mut self.past { v.push(s); }
+    }
+    /// The session under way, up to this moment.
+    pub fn current(&self) -> Option<Session> {
+        self.session.clone().map(|s| Session { end: now(), rx: s.rx.max(self.sample.rx), tx: s.tx.max(self.sample.tx), how: if self.view == View::Connected { "Connected now" } else { "Interrupted, reconnecting" }.into(), ..s })
+    }
+    fn recall(&mut self) { if self.page == Page::Stats && self.history && self.past.is_none() { self.past = Some(history::load()); } }
+
     // ---- staying connected ----
+    /// A connection that broke right away counts as a failed attempt, or the attempts would never slow down or end.
+    fn broke(&mut self) {
+        if self.view == View::Connected && now().saturating_sub(self.status.since) > 60 { (self.tries, self.began) = (0, None); }
+        self.began.get_or_insert_with(Instant::now);
+    }
+    /// A changed situation is worth a fresh round of attempts.
+    fn fresh(&mut self) { (self.tries, self.began) = (1, Some(Instant::now())); }
     /// Plans the next automatic attempt: soon at first, then every minute, later every five.
     fn again(&mut self, why: String) {
-        // A connection that broke right away counts as a failed attempt, or this would never slow down
-        if self.view == View::Connected && now().saturating_sub(self.status.since) > 60 { self.tries = 0; }
-        let secs = match self.tries { 0 => 1, 1 => 5, 2 => 10, 3 => 20, 4 => 30, 5..=15 => 60, _ => 300 };
+        self.broke();
+        let mut secs = match self.tries { 0 => 1, 1 => 5, 2 => 10, 3 => 20, 4 => 30, 5..=15 => 60, _ => 300 };
+        // Without a network there is nothing to try, so no limit runs out
+        if self.online {
+            let whole = self.cfg.minutes as u64 * minute();
+            let left = whole.saturating_sub(self.began.map_or(0, |t| t.elapsed().as_secs()));
+            let done = match self.cfg.limit {
+                Limit::Always => None,
+                Limit::Attempts => (self.tries >= self.cfg.attempts).then(|| format!("{} attempts", self.cfg.attempts)),
+                Limit::Minutes => { secs = secs.min(left.max(1)); (left == 0).then(|| amount(Limit::Minutes, self.cfg.minutes)) }
+            };
+            if let Some(n) = done {
+                self.note(format!("Stopped trying after {n}"));
+                return self.halt(if self.lost { "Could not reconnect" } else { "Could not connect" }, format!("{why} The app stopped trying after {n}."));
+            }
+        }
         self.tries += 1;
         self.why = why;
         self.wait(if self.online { secs } else { 30 });
@@ -314,6 +432,7 @@ impl App {
     fn resume(&mut self) {
         if self.updating || self.view != View::Disconnected || self.cfg.servers.is_empty() { return; }
         self.note("Connecting again after the update");
+        self.fresh();
         self.want = true;
         self.why = "Connecting again after the update.".into();
         self.wait(0);
@@ -321,7 +440,7 @@ impl App {
     /// The person does not want to wait for the countdown.
     fn hurry(&mut self) {
         if self.view != View::Waiting || self.next.is_none() { return; }
-        self.tries = 0;
+        self.fresh();
         self.next = Some(Instant::now());
         self.retry();
     }
@@ -330,13 +449,13 @@ impl App {
         if was != self.online { self.note(if self.online { "Network is back" } else { "No network" }); }
         if self.view != View::Waiting || self.link.is_some() { return; }
         // A new network needs a moment before names resolve
-        if self.online && !was { self.tries = 0; self.wait(2); }
+        if self.online && !was { self.fresh(); self.wait(2); }
         self.redraw();
     }
     fn wake(&mut self) {
         self.note("PC woke up");
         self.online = net::online();
-        if self.view == View::Waiting && self.link.is_none() { self.tries = 0; self.wait(3); }
+        if self.view == View::Waiting && self.link.is_none() { self.fresh(); self.wait(3); }
     }
 
     // ---- connecting ----
@@ -344,7 +463,8 @@ impl App {
         if self.updating || !matches!(self.view, View::Disconnected | View::Failed(..)) { return; }
         self.want = false;
         self.auto = false;
-        self.tries = 0;
+        (self.tries, self.began, self.hush) = (0, None, 0);
+        self.drops.clear();
         self.page = Page::Connect;
         self.scroll = 0.0;
         self.begin();
@@ -370,6 +490,7 @@ impl App {
                 self.gateway = r.host.clone();
                 self.start = Some(r.start.clone());
                 self.page_host = "Loading".into();
+                self.loaded = false;
                 self.go(View::Checking);
                 self.layout_child();
                 let pin = self.pin_for(&r.host);
@@ -382,6 +503,8 @@ impl App {
     fn reveal(&mut self) {
         self.stop(T_REVEAL);
         if self.view != View::Checking || self.browser.is_none() { return; }
+        // After a sleep the network is often not quite there. That is no reason to ask for a sign-in.
+        if self.auto && !self.loaded { return self.fail("Could not connect", "The sign-in page did not load."); }
         // Nobody asked for a window just now: say so in the tray instead of opening one
         if self.auto && !self.visible() { return self.fail("Sign-in needed", "Microsoft asks you to sign in again before the VPN can connect."); }
         self.note("Sign-in needs you, window expanded");
@@ -434,6 +557,7 @@ impl App {
     }
     fn send_stop(&self) { if let Some(p) = &self.link { let _ = p.send(&Request::Disconnect); } }
     fn disconnect(&mut self) {
+        self.leave(if self.updating { "Interrupted by an update." } else if self.quitting { "The app was closed." } else { "You disconnected." }, false);
         self.want = false;
         self.auto = false;
         match self.view {
@@ -451,14 +575,17 @@ impl App {
             // Cancel was pressed before the service had started: repeat it now
             Phase::Connecting | Phase::Connected if stopping => self.send_stop(),
             Phase::Connecting => self.go(View::Connecting(s.step)),
-            Phase::Connected if s.retrying => { self.why = "The network was interrupted.".into(); self.go(View::Waiting); }
+            Phase::Connected if s.retrying => { self.broke(); self.why = "The network was interrupted.".into(); self.go(View::Waiting); }
             Phase::Connected => { self.go(View::Connected); self.redraw(); }
-            Phase::Disconnecting => self.go(View::Disconnecting),
+            // Not asked for here: the service gives up on this connection, or still closes the one before it. The reason follows.
+            Phase::Disconnecting => if stopping { self.redraw() },
             Phase::Idle => {
                 self.link = None;
                 match s.failure {
                     _ if stopping => self.go(View::Disconnected),
-                    None => self.go(View::Disconnected),
+                    // The one before it is gone now, so this one can start
+                    None if matches!(self.view, View::Connecting(_)) => self.again("The previous connection was still closing.".into()),
+                    None => self.fail("Connection lost", "The background service closed the connection."),
                     Some(Failure::Refused) => self.fail("Sign-in refused", "Microsoft accepted your sign-in, but the gateway did not. Sign in again to get a new one-time pass."),
                     Some(Failure::Certificate(p)) => self.fail("Certificate not trusted", if p.is_empty() { "The gateway's certificate is not trusted.".into() } else { format!("The gateway presented {p}. Add it under Servers only if your IT team confirms it.") }),
                     Some(Failure::Dropped(t)) => self.fail("Connection lost", plain(t)),
@@ -493,8 +620,8 @@ impl App {
             Msg::Logo => { let h = self.cfg.server().host.clone(); if let Some(g) = &mut self.gfx { g.load_logo(&h); } self.redraw(); }
             Msg::BrowserFailed(g) if g == self.gen && matches!(self.view, View::Checking | View::Signin) => self.fail("Could not connect", "The sign-in page could not open. Microsoft Edge WebView2 may be missing or damaged."),
             Msg::Callback(g, s) if g == self.gen && self.browser.is_some() => self.callback(&s),
-            Msg::PageBusy(g) if g == self.gen && self.view == View::Checking => self.timer(T_REVEAL, 15000),
-            Msg::PageReady(g, ok) if g == self.gen && self.view == View::Checking => { if !ok { self.note("The sign-in page did not load completely"); } self.timer(T_REVEAL, 1200) }
+            Msg::PageBusy(g) if g == self.gen && self.view == View::Checking => { self.loaded = false; self.timer(T_REVEAL, 15000) }
+            Msg::PageReady(g, ok) if g == self.gen && self.view == View::Checking => { self.loaded = ok; if !ok { self.note("The sign-in page did not load completely"); } self.timer(T_REVEAL, 1200) }
             Msg::PageHost(g, h) if g == self.gen && !h.is_empty() => { self.page_host = h; self.redraw(); }
             Msg::Checked(asked, r) => {
                 if r.is_ok() { self.cfg.checked = now(); self.cfg.save(); }
@@ -502,7 +629,7 @@ impl App {
                     Ok(Some(r)) => {
                         self.note(format!("Version {} is available", r.version));
                         // The notice in the app stays, the one from Windows comes once
-                        if self.cfg.offered != r.version {
+                        if self.cfg.offered != r.version && self.snoozed().is_none() {
                             self.cfg.offered = r.version.clone();
                             self.cfg.save();
                             self.toast("Update available", &format!("Open VPN Connect to install version {}.", r.version), false);
@@ -629,6 +756,7 @@ impl App {
         }
         if self.view == View::Connected { self.timer(T_TICK, 1000); self.tick(); }
         if self.view == View::Waiting { self.retry(); }
+        self.recall();
         self.redraw();
     }
     fn hide(&mut self) {
@@ -638,13 +766,14 @@ impl App {
     /// Drops the drawing objects and hands unused memory back while nobody is looking.
     fn slim(&mut self) {
         self.gfx = None;
+        self.past = None;
         self.motion.clear();
         self.stop(T_TICK);
         self.speed.clear();
         self.last = None;
         if self.browser.is_none() { unsafe { let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); } }
     }
-    fn end(&mut self) { config::release_links(); self.tray(false); unsafe { let _ = DestroyWindow(self.h); } }
+    fn end(&mut self) { self.leave("The app was closed.", false); config::release_links(); self.tray(false); unsafe { let _ = DestroyWindow(self.h); } }
     fn quit(&mut self) {
         self.quitting = true;
         match self.view {
@@ -809,11 +938,22 @@ impl App {
         if let View::Failed(..) = self.view { self.go(View::Disconnected); }
     }
     fn click(&mut self, id: Id) {
+        let sure = std::mem::take(&mut self.sure);
         match id {
             Id::Nav(p) => { self.page = p; self.scroll = 0.0; self.chart_x = None; if p == Page::Stats { self.ticks = 0; } }
             Id::Pick => { self.page = Page::Servers; self.scroll = 0.0; }
             Id::Primary => match self.view { View::Disconnected | View::Failed(..) => self.connect(), _ => self.disconnect() },
             Id::Now => self.hurry(),
+            Id::Tab(h) => { self.history = h; self.scroll = 0.0; self.chart_x = None; self.ticks = 0; self.turned = Instant::now(); }
+            Id::Wipe => if sure { history::clear(); self.past = Some(vec![]); self.scroll = 0.0; self.note("History deleted"); } else { self.sure = true },
+            Id::Snooze => { let t = if self.snoozed().is_some() { 0 } else { now() + 60 * minute() }; self.snooze(t) }
+            Id::Limit(l) => { self.cfg.limit = l; self.cfg.save(); }
+            Id::Less | Id::More => {
+                let up = id == Id::More;
+                let (v, all): (&mut u32, &[u32]) = if self.cfg.limit == Limit::Minutes { (&mut self.cfg.minutes, &[5, 10, 15, 30, 60, 120, 240, 480]) } else { (&mut self.cfg.attempts, &[3, 5, 10, 20, 50, 100]) };
+                let next = if up { all.iter().find(|n| **n > *v) } else { all.iter().rev().find(|n| **n < *v) };
+                if let Some(n) = next { *v = *n; self.cfg.save(); }
+            }
             Id::External => self.external(),
             Id::UsePaste => { let t = self.paste.value(); self.callback(&t); }
             Id::Server(i) => self.select(i),
@@ -850,12 +990,13 @@ impl App {
                 }
             }
             Id::Toggle(n) => {
-                match n { 0 => self.cfg.keep ^= true, 1 => { self.cfg.boot ^= true; config::set_boot(self.cfg.boot) } 2 => self.cfg.auto ^= true, 3 => { self.cfg.retry ^= true; if self.view == View::Connected { self.want = self.cfg.retry; } } 4 => self.cfg.updates ^= true, _ => self.cfg.silent ^= true }
+                match n { 0 => self.cfg.keep ^= true, 1 => { self.cfg.boot ^= true; config::set_boot(self.cfg.boot) } 2 => self.cfg.auto ^= true, 3 => { self.cfg.retry ^= true; if self.view == View::Connected { self.want = self.cfg.retry; } } 4 => self.cfg.updates ^= true, 6 => return self.click(Id::Snooze), _ => self.cfg.silent ^= true }
                 self.cfg.save();
                 if n == 0 && !self.cfg.keep && self.browser.is_none() { for id in self.cfg.saved() { browser::forget(id); } }
             }
             Id::News => {
                 self.click(Id::Nav(Page::Settings));
+                self.scroll = 1e5;
                 if matches!(self.update, update::State::Available(_)) { self.click(Id::Update); }
             }
             Id::Update => match self.update.clone() {
@@ -869,6 +1010,7 @@ impl App {
             Id::Max => unsafe { let _ = ShowWindow(self.h, if IsZoomed(self.h).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }); },
             Id::Paste | Id::Pin | Id::Draft | Id::Chart | Id::LogBox => {}
         }
+        self.recall();
         self.redraw();
     }
     fn edited(&mut self) {
@@ -926,6 +1068,15 @@ fn hurry(on: bool) {
         let _ = SetThreadPriority(t, if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL });
     }
 }
+/// Shorter in tests.
+fn minute() -> u64 {
+    #[cfg(feature = "demo")]
+    if let Some(n) = std::env::var("VPN_CONNECT_MINUTE").ok().and_then(|v| v.parse().ok()) { return n; }
+    60
+}
+pub fn amount(l: Limit, n: u32) -> String {
+    match l { Limit::Attempts => format!("{n} attempts"), _ if n == 60 => "1 hour".into(), _ if n > 60 => format!("{} hours", n / 60), _ => format!("{n} minutes") }
+}
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 #[cfg(feature = "demo")]
 fn perf(t0: Instant, c: &[RECT]) {
@@ -954,7 +1105,7 @@ fn serve_once(page: String) -> Option<String> {
 fn xy(l: LPARAM) -> (i32, i32) { (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32) }
 
 fn tray_menu() {
-    let Some((v, owner, waits)) = with(|a| (a.view.clone(), a.menu, a.view == View::Waiting && a.next.is_some())) else { return };
+    let Some((v, owner, waits, quiet)) = with(|a| (a.view.clone(), a.menu, a.view == View::Waiting && a.next.is_some(), a.snoozed())) else { return };
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(m, MF_STRING, 1, w!("Open"));
@@ -962,6 +1113,11 @@ fn tray_menu() {
         let (id, t) = match v { View::Disconnected | View::Failed(..) => (2, w!("Connect")), View::Disconnecting => (0, w!("Disconnecting")), View::Connected => (3, w!("Disconnect")), _ => (3, w!("Cancel")) };
         let _ = AppendMenuW(m, if id == 0 { MF_STRING | MF_GRAYED } else { MF_STRING }, id, t);
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        if let Some(t) = quiet { let _ = AppendMenuW(m, MF_STRING, 10, PCWSTR(wide(&format!("Notifications are snoozed until {}. Turn on", history::clock(t))).as_ptr())); }
+        else if let Ok(s) = CreatePopupMenu() {
+            for (id, t) in [(6, w!("For 30 minutes")), (7, w!("For 1 hour")), (8, w!("For 4 hours")), (9, w!("Until tomorrow morning"))] { let _ = AppendMenuW(s, MF_STRING, id, t); }
+            let _ = AppendMenuW(m, MF_POPUP, s.0 as usize, w!("Snooze notifications"));
+        }
         let _ = AppendMenuW(m, MF_STRING, 4, w!("Quit"));
         let _ = SetMenuDefaultItem(m, 1, 0);
         let mut p = POINT::default();
@@ -975,7 +1131,7 @@ fn tray_menu() {
         let c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, owner, None).0;
         let _ = KillTimer(Some(h), T_ANIM);
         let _ = DestroyMenu(m);
-        with(|a| match c { 1 => a.show(), 2 => a.connect(), 3 => a.disconnect(), 4 => a.quit(), 5 => a.hurry(), _ => {} });
+        with(|a| match c { 1 => a.show(), 2 => a.connect(), 3 => a.disconnect(), 4 => a.quit(), 5 => a.hurry(), 6 => a.snooze(now() + 1800), 7 => a.snooze(now() + 3600), 8 => a.snooze(now() + 4 * 3600), 9 => a.snooze(history::morning(now())), 10 => a.snooze(0), _ => {} });
     }
 }
 
@@ -1124,7 +1280,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             WM_TIMER if w.0 == T_ANIM => { if with(|a| { let m = a.moving(); if m { a.step(); } m }) == Some(true) { let _ = UpdateWindow(h); } zero }
             WM_SETTINGCHANGE => { with(|a| a.taste()); DefWindowProcW(h, m, w, l) }
             WM_TIMER => {
-                with(|a| match w.0 { T_REVEAL => a.reveal(), T_TICK => a.tick(), T_QUIT => a.end(), T_UPDATE => a.daily(), T_RETRY => a.retry(), T_WARN => a.warn(), _ => {} });
+                with(|a| match w.0 { T_REVEAL => a.reveal(), T_TICK => a.tick(), T_QUIT => a.end(), T_UPDATE => a.daily(), T_RETRY => a.retry(), T_WARN => a.warn(), T_QUIET => a.awake(), T_COUNT => a.count(), _ => {} });
                 zero
             }
             WM_MSG => {
@@ -1160,7 +1316,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             WM_CLOSE => { with(|a| a.hide()); zero }
             // The taskbar button and Windows shortcuts minimise this way
             WM_SYSCOMMAND if w.0 & 0xfff0 == SC_MINIMIZE as usize => { with(|a| a.hide()); zero }
-            WM_ENDSESSION => { if w.0 != 0 { config::release_links(); } zero }
+            WM_ENDSESSION => { if w.0 != 0 { config::release_links(); with(|a| a.leave("Windows shut down or signed out.", false)); } zero }
             WM_DESTROY => { PostQuitMessage(0); zero }
             // Explorer restarted: the tray icon has to be added again
             _ if m == TASKBAR.with(|t| t.get()) && m != 0 => { with(|a| { a.tray_on = None; a.tray(true) }); zero }
@@ -1215,15 +1371,17 @@ fn main() -> Result<()> {
             h, child, menu, gfx: None, page: Page::Connect, view: View::Disconnected, hover: None, down: None, focus: None, keys: false, scroll: 0.0, max_scroll: 0.0,
             paste: Edit { secret: true, ..Default::default() }, pin: Edit::default(), draft: Edit::default(), draft_bad: false, adding: false, external: false, page_host: String::new(),
             base_w: MIN.0, open: false, before: RECT::default(), anim: None, hits: vec![], status: Status::default(), speed: VecDeque::new(), motion: Motion::new(), born: Instant::now(), turned: Instant::now(), headed: Instant::now(), said: Instant::now(), moved: Instant::now(), drawn: Page::Connect, live: R::default(), sample: Default::default(), last: None, latency: None, ticks: 0,
-            log: VecDeque::new(), chart_x: None, gen: 0, stage: Stage::Gateway, gateway: String::new(), start: None, browser: None, link: None, quitting: false, want: false, auto: false, tries: 0, outage: false, lost: false, told: false, online: true, why: String::new(), next: None, update: update::State::Unknown, updating: false, was_on: false, looked: false, tray_on: None, cfg,
+            log: VecDeque::new(), chart_x: None, gen: 0, stage: Stage::Gateway, gateway: String::new(), start: None, browser: None, loaded: false, link: None, quitting: false, want: false, auto: false, tries: 0, began: None, drops: vec![], hush: 0, session: None, past: None, history: false, sure: false, outage: false, lost: false, told: false, online: true, why: String::new(), next: None, update: update::State::Unknown, updating: false, was_on: false, looked: false, tray_on: None, cfg,
         };
         let pin = app.cfg.server().pin.clone();
         app.pin.set(&pin);
         app.tray(true);
         update::tidy();
+        history::tidy();
+        app.arm();
         app.timer(T_UPDATE, 8000);
         app.online = net::watch();
-        if app.cfg.auto && !app.cfg.servers.is_empty() { app.want = true; app.why = "Connecting as it opened.".into(); app.wait(0); }
+        if app.cfg.auto && !app.cfg.servers.is_empty() { app.want = true; app.why = "Connecting as it opened.".into(); app.fresh(); app.wait(0); }
         #[cfg(feature = "demo")]
         demo(&mut app);
         app.taste();
@@ -1233,7 +1391,7 @@ fn main() -> Result<()> {
         if from.is_some() {
             if let [x, y, w, t] = of("--at=").unwrap_or("").split(',').filter_map(|n| n.parse::<i32>().ok()).collect::<Vec<_>>()[..] { let _ = SetWindowPos(h, None, x, y, w, t, SWP_NOZORDER | SWP_NOACTIVATE); }
             with(|a| {
-                if let Some(p) = [Page::Connect, Page::Servers, Page::Stats, Page::Log, Page::Settings].into_iter().find(|p| of("--page=") == Some(&(*p as u8).to_string())) { a.page = p; a.drawn = p; }
+                if let Some(p) = [Page::Connect, Page::Servers, Page::Stats, Page::Log, Page::Settings].into_iter().find(|p| of("--page=") == Some(&(*p as u8).to_string())) { a.page = p; a.drawn = p; a.scroll = if p == Page::Settings { 1e5 } else { 0.0 }; }
                 a.update = update::State::Updated;
                 a.note(format!("Updated to version {}", update::version()));
                 if has("--vpn-was-on") { a.resume(); }
@@ -1308,6 +1466,24 @@ fn demo(a: &mut App) {
         "servers-on" => { a.page = Page::Servers; a.view = View::Connected; a.cfg.servers[0].accounts[0].user = "firstname.lastname@example.com".into(); }
         "waiting" => { a.view = View::Waiting; a.why = "The server could not be reached.".into(); a.next = Some(Instant::now() + Duration::from_secs(20)); }
         "offline" => { a.view = View::Waiting; a.online = false; a.next = Some(Instant::now() + Duration::from_secs(20)); }
+        "snoozed" => { a.view = View::Waiting; a.outage = true; a.why = "The server ended the session.".into(); a.next = Some(Instant::now() + Duration::from_secs(20)); a.cfg.limit = Limit::Attempts; a.tries = 4; a.hush = now() + 1800; }
+        "limited" => { a.view = View::Waiting; a.outage = true; a.why = "The server could not be reached.".into(); a.next = Some(Instant::now() + Duration::from_secs(20)); a.cfg.limit = Limit::Minutes; a.began = Some(Instant::now()); }
+        "gave-up" => a.view = View::Failed("Could not reconnect", "The server could not be reached. The app stopped trying after 30 minutes.".into()),
+        "limits" => { a.page = Page::Settings; a.cfg.known = true; a.cfg.limit = Limit::Minutes; }
+        "limits-end" => { a.page = Page::Settings; a.cfg.known = true; a.cfg.limit = Limit::Attempts; a.cfg.snooze = now() + 1800; a.scroll = 1e5; a.update = update::sample(); }
+        "history-none" => { a.page = Page::Stats; a.history = true; a.past = Some(vec![]); }
+        "history" | "history-end" | "history-two" => {
+            a.page = Page::Stats;
+            a.history = true;
+            a.scroll = if d == "history-end" { 1e5 } else { 0.0 };
+            let t = now();
+            a.past = Some([(400, 9, 120, 9, 0), (76, 8, 2210, 190, 1), (53, 3, 640, 51, 0), (50, 1, 90, 8, 2), (29, 7, 3120, 260, 0), (6, 2, 412, 38, 1)].iter().map(|(ago, h, rx, tx, how)| {
+                let (start, two) = (t - ago * 3600, d == "history-two" && *how == 0);
+                Session { server: "vpn.example.com".into(), user: if two { "admin@example.com" } else { "me@example.com" }.into(), start, end: start + h * 3300, rx: rx * 1_000_000, tx: tx * 1_000_000, how: ["You disconnected.", "The server ended the session.", "Interrupted by an update."][*how].into(), lost: *how == 1, day: history::day(start) }
+            }).collect());
+            a.view = View::Connected;
+            a.session = Some(Session { server: "vpn.example.com".into(), user: "me@example.com".into(), start: t - 754, rx: 38_000_000, tx: 4_000_000, day: history::day(t - 754), ..Default::default() });
+        }
         "log" => a.page = Page::Log,
         "settings" => { a.page = Page::Settings; a.cfg.known = true; }
         "stats" => {

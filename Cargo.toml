@@ -1,6 +1,6 @@
 [package]
 name = "vpn-connect"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/mattiafelice-palermo/vpn-connect"
@@ -46,6 +46,7 @@ features = [
   "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common",
   "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Imaging",
   "Win32_Networking_WinHttp", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis",
+  "Win32_System_Time", "Win32_Globalization",
   "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell",
 ]
 
