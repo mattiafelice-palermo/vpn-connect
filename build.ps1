@@ -12,9 +12,10 @@ foreach ($line in Get-Content payload\openconnect.sha256) {
     if ((Get-FileHash "payload\openconnect\$name" -Algorithm SHA256).Hash -ne $hash) { throw "Checksum mismatch: $name" }
 }
 
-# Keeps this PC's folder names, and so the user name, out of the programs
+# Keeps this PC's folder names, and so the user name, out of the programs.
+# crt-static: the programs also start on a PC without the Visual C++ runtime
 $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-$env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$env:USERPROFILE=home", "--remap-path-prefix=$PSScriptRoot=src", "--remap-path-prefix=$cargo=cargo") -join [char]0x1f
+$env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$env:USERPROFILE=home", "--remap-path-prefix=$PSScriptRoot=src", "--remap-path-prefix=$cargo=cargo", '-Ctarget-feature=+crt-static') -join [char]0x1f
 
 if ($Step -ne 'Setup') {
     cargo build --release --locked @extra --bin vpn-connect --bin vpn-connect-service
