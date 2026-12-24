@@ -25,10 +25,10 @@ impl Account {
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
-pub struct Config { pub servers: Vec<Server>, pub selected: usize, pub keep: bool, pub boot: bool, pub known: bool, pub updates: bool, pub checked: u64, pub auto: bool, pub retry: bool, pub silent: bool }
+pub struct Config { pub servers: Vec<Server>, pub selected: usize, pub keep: bool, pub boot: bool, pub known: bool, pub updates: bool, pub checked: u64, pub auto: bool, pub retry: bool, pub silent: bool, pub offered: String }
 impl Default for Config {
     fn default() -> Self {
-        Config { servers: vec![], selected: 0, keep: true, boot: false, known: false, updates: true, checked: 0, auto: false, retry: true, silent: false }
+        Config { servers: vec![], selected: 0, keep: true, boot: false, known: false, updates: true, checked: 0, auto: false, retry: true, silent: false, offered: String::new() }
     }
 }
 

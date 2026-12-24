@@ -21,6 +21,9 @@ fn env(_: &str) -> Option<String> { None }
 #[cfg(feature = "demo")]
 fn env(k: &str) -> Option<String> { std::env::var(k).ok() }
 
+#[cfg(feature = "demo")]
+pub fn sample() -> State { State::Available(Release { version: "0.4.0".into(), url: String::new(), sha256: String::new() }) }
+
 pub fn version() -> String { env("VPN_CONNECT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION").into()) }
 fn numbers(v: &str) -> Option<[u32; 3]> {
     let mut p = v.trim_start_matches('v').split('.').map(|n| n.parse().ok());

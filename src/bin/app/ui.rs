@@ -4,7 +4,7 @@ use crate::{update::State, config::Path, edit::Edit, gfx::*, motion::{Motion, AL
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Page { Connect, Servers, Stats, Log, Settings }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Id { Nav(Page), Min, Max, Close, Primary, Now, Pick, External, Paste, UsePaste, Server(usize), Remove, Account(usize), DropAccount(usize), AddAccount, PathSel(Path), Pin, Draft, Save, Add, Toggle(u8), Forget, Update, Chart, LogBox }
+pub enum Id { Nav(Page), Min, Max, Close, Primary, Now, Pick, External, Paste, UsePaste, Server(usize), Remove, Account(usize), DropAccount(usize), AddAccount, PathSel(Path), Pin, Draft, Save, Add, Toggle(u8), Forget, Update, News, Chart, LogBox }
 pub struct Hit { pub id: Id, pub r: R, pub tab: bool }
 
 const INK: C = rgb(0x171C20);
@@ -72,6 +72,7 @@ impl P<'_> {
         self.g.fill(r(0.0, 0.0, 84.0, self.h), 0.0, white(0.34));
         self.rail();
         self.caption();
+        self.news();
         let main = if self.a.split() { self.a.base_w } else { self.w };
         // A new page rises into place
         let e = self.m().since(self.a.turned, 260.0, r(84.0, 44.0, main - 84.0, self.h));
@@ -130,6 +131,32 @@ impl P<'_> {
         }
     }
 
+    /// A new version, on every page but Settings, whose own card says the same.
+    fn news(&mut self) {
+        let (text, act) = match &self.a.update {
+            State::Available(r) => (format!("Version {} is available", r.version), "Update"),
+            State::Downloading(_, k) => (format!("Downloading the update, {:.0}%", k * 100.0), ""),
+            State::Approve => ("Windows asks for your permission".into(), ""),
+            State::Installing => ("Installing the update".into(), ""),
+            _ => return,
+        };
+        let aw = if act.is_empty() { 0.0 } else { self.g.width(act, 13.0, F::Med).ceil() + 12.0 };
+        let room = self.w - 128.0 - 8.0 - 96.0 - 24.0 - aw;
+        let text = if self.g.width(&text, 13.0, F::Reg) > room { "New version".to_string() } else { text };
+        let tw = self.g.width(&text, 13.0, F::Reg).ceil();
+        let b = r(96.0, 10.0, tw + aw + 24.0, 32.0);
+        let show = self.a.page != Page::Settings;
+        let k = self.on(Id::News, show, r(84.0, 0.0, self.w - 212.0, 52.0));
+        if k == 0.0 { return; }
+        self.g.enter(k, (k - 1.0) * 10.0);
+        self.g.fill(b, 8.0, rgb(0xBFE2F4));
+        self.state(Id::News, b, 8.0);
+        self.g.text(&text, r(b.x + 12.0, b.y, tw + 1.0, b.h), 13.0, F::Reg, rgb(0x00344B), Al::L);
+        self.g.text(act, r(b.x + 24.0 + tw, b.y, aw, b.h), 13.0, F::Med, DEEP, Al::L);
+        if show { self.hit(Id::News, b, true); }
+        self.g.enter(1.0, 0.0);
+    }
+
     fn connect(&mut self, main: f32, shown: f32) {
         let w = (main - 84.0 - 72.0).min(420.0);
         let x = 84.0 + (main - 84.0 - w) / 2.0;
@@ -171,7 +198,7 @@ impl P<'_> {
             View::Connecting(s) => ("Connecting", ["Contacting the gateway.", "Starting the tunnel.", "Setting routes and DNS."][(*s).min(2) as usize].into()),
             View::Connected => ("Connected", String::new()),
             View::Waiting => ("Reconnecting", self.a.waiting()),
-            View::Disconnecting if self.a.updating => ("Updating", "The VPN is off until the new version is in place.".into()),
+            View::Disconnecting if self.a.updating => ("Updating", if self.a.was_on { "The VPN comes back when the new version is in place." } else { "This takes a few seconds." }.into()),
             View::Disconnecting => ("Disconnecting", "Restoring your routes and DNS.".into()),
             View::Failed(t, d) => (*t, d.clone()),
         };
@@ -501,11 +528,11 @@ impl P<'_> {
             State::Unknown => (String::new(), "Check now"),
             State::Checking => ("Asking GitHub.".into(), ""),
             State::Latest => ("This is the newest version.".into(), "Check now"),
-            State::Available(r) => (format!("Version {} is available.{}", r.version, if live { " Updating ends your connection." } else { "" }), "Update"),
+            State::Available(r) => (format!("Version {} is available.{}", r.version, if live { " Your VPN reconnects afterwards." } else { "" }), "Update"),
             State::Downloading(v, _) => (format!("Downloading version {v}."), ""),
             State::Approve => ("Windows asks for your permission.".into(), ""),
             State::Installing => ("Installing. This takes a few seconds.".into(), ""),
-            State::Updated => (if self.a.was_on && !live { "Updated just now. The VPN is off: choose Connect to use it again." } else { "Updated just now." }.into(), "Check now"),
+            State::Updated => ("Updated just now.".into(), "Check now"),
             State::Failed(e) => (e.clone(), "Try again"),
         };
         let bw = if button.is_empty() { 0.0 } else { self.g.width(button, 14.0, F::Med).ceil() + 32.0 };

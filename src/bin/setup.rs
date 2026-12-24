@@ -36,15 +36,42 @@ fn close_app(dir: &Path, keep: u32) {
     finish(|p| same(p, &exe), if asked { 30 } else { 5 }, keep);
 }
 fn ask_to_quit(pids: &[u32]) -> bool {
+    let w = windows_of(pids);
+    w.iter().filter(|h| unsafe { PostMessageW(Some(**h), WM_APP + 3, WPARAM(0), LPARAM(0)) }.is_ok()).count() > 0
+}
+/// 0 comes from a version that does not know the question, or an app that is not ready yet.
+fn resume(h: HWND, now: bool) -> usize {
+    let mut r = 0;
+    unsafe { SendMessageTimeoutW(h, WM_APP + 4, WPARAM(now as usize), LPARAM(0), SMTO_ABORTIFHUNG, 2000, Some(&mut r)); }
+    r
+}
+/// Whether the VPN is on or being connected, so that it can come back after the update.
+fn wanted(dir: &Path) -> bool {
+    let pids = running(|p| same(p, &dir.join("vpn-connect.exe")));
+    match windows_of(&pids).first().map(|h| resume(*h, false)) {
+        Some(1) => true,
+        Some(2) => false,
+        _ => !pids.is_empty() && !running(|p| same(p, &dir.join(r"openconnect\openconnect.exe"))).is_empty(),
+    }
+}
+/// Waits for the reopened app and lets it connect.
+fn reconnect(dir: &Path) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end {
+        if windows_of(&running(|p| same(p, &dir.join("vpn-connect.exe")))).iter().any(|h| resume(*h, true) == 1) { return; }
+        sleep(Duration::from_millis(200));
+    }
+}
+fn windows_of(pids: &[u32]) -> Vec<HWND> {
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
-        let (pids, asked) = &mut *(l.0 as *mut (&[u32], bool));
+        let (pids, found) = &mut *(l.0 as *mut (&[u32], Vec<HWND>));
         let (mut pid, mut name) = (0, [0u16; 32]);
         GetWindowThreadProcessId(h, Some(&mut pid));
         let n = GetClassNameW(h, &mut name) as usize;
-        if pids.contains(&pid) && String::from_utf16_lossy(&name[..n]).starts_with("VpnConnectWindow") { *asked |= PostMessageW(Some(h), WM_APP + 3, WPARAM(0), LPARAM(0)).is_ok(); }
+        if pids.contains(&pid) && String::from_utf16_lossy(&name[..n]).starts_with("VpnConnectWindow") { found.push(h); }
         true.into()
     }
-    let mut state = (pids, false);
+    let mut state = (pids, vec![]);
     unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut state as *mut _ as isize)); }
     state.1
 }
@@ -295,19 +322,23 @@ fn main() {
         let d = Path::new(d);
         let mut sd = PSECURITY_DESCRIPTOR::default();
         unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(SDDL, SDDL_REVISION_1, &mut sd, None).expect("SDDL"); }
+        let vpn = wanted(d);
         let work = || { close_app(d, keep); step("Stopping the background service"); finish(|p| ours(p, d), 3, keep); copy_files(d) };
         let r = if quiet { work() } else { progress(w!("Installing VPN Connect"), work) };
         if let Err(e) = &r { let _ = fs::write(d.join("error.txt"), e); }
         if app.is_some() { tell(d, &r); }
+        // The test opens the app itself, with its own settings
+        if has("--resume") && vpn { reconnect(d); }
         std::process::exit(r.is_err() as i32);
     }
     let dir = target();
     let open = !running(|p| same(p, &dir.join("vpn-connect.exe"))).is_empty();
+    let vpn = wanted(&dir);
     let remove = has("--uninstall");
     if remove {
         if !quiet && !ask("Remove VPN Connect from this PC?\n\nAn active connection is ended first.", MB_YESNO | MB_ICONQUESTION) { return; }
     } else if !quiet && !update {
-        let note = if open { "\n\nVPN Connect is open. Setup closes it first, which ends any active connection, and opens it again afterwards." } else { "" };
+        let note = if open { "\n\nVPN Connect is open. Setup closes it first, which interrupts any active connection, then opens it again and reconnects." } else { "" };
         if !ask(&format!("Install VPN Connect {} in\n{}?\n\nThis adds the app, a background service that runs openconnect, and a Start menu entry.{note}", env!("CARGO_PKG_VERSION"), dir.display()), MB_OKCANCEL | MB_ICONINFORMATION) { return; }
     }
     let work = || if remove { uninstall(&dir) } else { install(&dir, keep) };
@@ -317,12 +348,15 @@ fn main() {
         let Err(e) = r else { break };
         if quiet || !ask(&format!("Setup could not finish.\n\n{e}"), MB_RETRYCANCEL | MB_ICONERROR) {
             // The version that was there still works
-            if !remove && open && !quiet { launch(&dir); }
+            if !remove && open && !quiet { launch(&dir); if vpn { reconnect(&dir); } }
             std::process::exit(1);
         }
     }
     if remove {
         if !quiet && ask("VPN Connect was removed.\n\nAlso delete your saved servers and saved Microsoft sign-in?", MB_YESNO | MB_ICONQUESTION) { forget_user(); }
         remove_self(&dir);
-    } else if !quiet { launch(&dir); }
+    } else if !quiet {
+        launch(&dir);
+        if vpn { reconnect(&dir); }
+    }
 }

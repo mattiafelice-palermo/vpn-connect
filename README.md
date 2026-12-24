@@ -17,13 +17,14 @@ and stops by itself about a minute after the connection ends. Remove it from Win
 
 ## Update
 
-The app asks GitHub once a day whether this project has a newer release, and shows it under **Settings**. Nothing is
+The app asks GitHub when it opens, and once a day, whether this project has a newer release. A notice at the top of
+every page then offers it, and **Settings** shows it too. Nothing is
 downloaded until you choose **Update**. The installer must match the SHA-256 checksum GitHub lists for it, and Windows
 then asks for permission. The app stays open and shows the progress, then the new version takes its place. Updating
-ends an active connection and keeps your settings. The daily check can be switched off in **Settings**.
+interrupts an active connection, brings it back afterwards and keeps your settings. The daily check can be switched off in **Settings**.
 
-Running a newer `VPN-Connect-Setup.exe` by hand works too. VPN Connect can stay open: setup closes it, which ends the
-connection, and opens it again afterwards. If a file
+Running a newer `VPN-Connect-Setup.exe` by hand works too. VPN Connect can stay open: setup closes it, opens it
+again afterwards and reconnects if the VPN was on. If a file
 cannot be replaced, setup puts the old version back and offers to try again.
 
 ## Closing
@@ -120,6 +121,6 @@ VPN Connect collects no usage data, and its developer receives nothing from it. 
   organisation's logo from it. The page is shown by
   Microsoft Edge WebView2, a part of Windows that may contact Microsoft by itself, for example to check for dangerous
   sites. [Microsoft's privacy statement](https://privacy.microsoft.com/privacystatement) applies;
-- GitHub, once a day, to ask whether there is a newer version. This can be switched off in **Settings**.
+- GitHub, when the app opens and once a day, to ask whether there is a newer version. This can be switched off in **Settings**.
   [GitHub's privacy statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement)
   applies.

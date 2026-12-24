@@ -33,6 +33,8 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_SHOW: u32 = WM_APP + 2;
 /// Sent by the installer before it replaces or removes files.
 const WM_LEAVE: u32 = WM_APP + 3;
+/// Setup run by hand asks whether the VPN is wanted (1 yes, 2 no), and afterwards, with w = 1, for it to come back.
+const WM_RESUME: u32 = WM_APP + 4;
 const T_REVEAL: usize = 1;
 const T_ANIM: usize = 2;
 const T_TICK: usize = 3;
@@ -146,6 +148,7 @@ pub struct App {
     /// The files are being replaced, so nothing may connect. Then whether the VPN was on before.
     pub updating: bool,
     pub was_on: bool,
+    looked: bool,
     tray_on: Option<bool>,
 }
 
@@ -307,6 +310,14 @@ impl App {
         self.redraw();
     }
     fn wanted(&self) -> bool { matches!(self.view, View::Checking | View::Signin | View::Connecting(_) | View::Connected | View::Waiting) }
+    /// The VPN was on when an update interrupted it.
+    fn resume(&mut self) {
+        if self.updating || self.view != View::Disconnected || self.cfg.servers.is_empty() { return; }
+        self.note("Connecting again after the update");
+        self.want = true;
+        self.why = "Connecting again after the update.".into();
+        self.wait(0);
+    }
     /// The person does not want to wait for the countdown.
     fn hurry(&mut self) {
         if self.view != View::Waiting || self.next.is_none() { return; }
@@ -490,7 +501,12 @@ impl App {
                 self.update = match r {
                     Ok(Some(r)) => {
                         self.note(format!("Version {} is available", r.version));
-                        self.toast("Update available", &format!("VPN Connect {} can be installed from Settings.", r.version), false);
+                        // The notice in the app stays, the one from Windows comes once
+                        if self.cfg.offered != r.version {
+                            self.cfg.offered = r.version.clone();
+                            self.cfg.save();
+                            self.toast("Update available", &format!("Open VPN Connect to install version {}.", r.version), false);
+                        }
                         update::State::Available(r)
                     }
                     Ok(None) => update::State::Latest,
@@ -517,6 +533,8 @@ impl App {
                     Ok(false) => update::State::Failed("Update cancelled.".into()),
                     Err(e) => { self.note(format!("Update: {e}")); update::State::Failed(e) }
                 };
+                // The old version is still in place and works
+                if std::mem::take(&mut self.was_on) { self.resume(); }
                 self.redraw();
             }
             Msg::LinkUp(p) => { self.link = Some(p); }
@@ -544,7 +562,9 @@ impl App {
     fn daily(&mut self) {
         self.timer(T_UPDATE, 6 * 3600 * 1000);
         let idle = matches!(self.update, update::State::Unknown | update::State::Latest | update::State::Updated | update::State::Failed(_));
-        if self.cfg.updates && idle && now().saturating_sub(self.cfg.checked) > 86400 { update::check(false); }
+        // Also each time the app opens, or the notice would be gone until the next day
+        let first = !std::mem::replace(&mut self.looked, true);
+        if self.cfg.updates && idle && (first || now().saturating_sub(self.cfg.checked) > 86400) { update::check(false); }
     }
 
     /// The files are in place. The new version opens exactly where this one is and then closes it.
@@ -558,7 +578,6 @@ impl App {
             if IsZoomed(self.h).as_bool() { r = at.rcNormalPosition; args.push("--max".into()); }
             args.push(format!("--at={},{},{},{}", r.left, r.top, r.right - r.left, r.bottom - r.top));
             if !self.visible() { args.push("--tray".into()); } else if GetForegroundWindow() != self.h { args.push("--behind".into()); }
-            // For the version after this one, which can bring the connection back
             if self.was_on { args.push("--vpn-was-on".into()); }
             plain_swap(self.h, true);
         }
@@ -834,6 +853,10 @@ impl App {
                 match n { 0 => self.cfg.keep ^= true, 1 => { self.cfg.boot ^= true; config::set_boot(self.cfg.boot) } 2 => self.cfg.auto ^= true, 3 => { self.cfg.retry ^= true; if self.view == View::Connected { self.want = self.cfg.retry; } } 4 => self.cfg.updates ^= true, _ => self.cfg.silent ^= true }
                 self.cfg.save();
                 if n == 0 && !self.cfg.keep && self.browser.is_none() { for id in self.cfg.saved() { browser::forget(id); } }
+            }
+            Id::News => {
+                self.click(Id::Nav(Page::Settings));
+                if matches!(self.update, update::State::Available(_)) { self.click(Id::Update); }
             }
             Id::Update => match self.update.clone() {
                 update::State::Available(r) => { self.update = update::State::Downloading(r.version.clone(), 0.0); self.note(format!("Downloading version {}", r.version)); update::install(r, self.h.0 as isize) }
@@ -1124,6 +1147,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_SHOW => { with(|a| a.show()); zero }
             WM_LEAVE => { with(|a| a.quit()); zero }
+            WM_RESUME => LRESULT(with(|a| if w.0 == 1 { a.resume(); 1 } else if a.wanted() { 1 } else { 2 }).unwrap_or(0)),
             WM_COPYDATA => {
                 let c = &*(l.0 as *const COPYDATASTRUCT);
                 if c.dwData == 1 && c.cbData < 65536 {
@@ -1191,7 +1215,7 @@ fn main() -> Result<()> {
             h, child, menu, gfx: None, page: Page::Connect, view: View::Disconnected, hover: None, down: None, focus: None, keys: false, scroll: 0.0, max_scroll: 0.0,
             paste: Edit { secret: true, ..Default::default() }, pin: Edit::default(), draft: Edit::default(), draft_bad: false, adding: false, external: false, page_host: String::new(),
             base_w: MIN.0, open: false, before: RECT::default(), anim: None, hits: vec![], status: Status::default(), speed: VecDeque::new(), motion: Motion::new(), born: Instant::now(), turned: Instant::now(), headed: Instant::now(), said: Instant::now(), moved: Instant::now(), drawn: Page::Connect, live: R::default(), sample: Default::default(), last: None, latency: None, ticks: 0,
-            log: VecDeque::new(), chart_x: None, gen: 0, stage: Stage::Gateway, gateway: String::new(), start: None, browser: None, link: None, quitting: false, want: false, auto: false, tries: 0, outage: false, lost: false, told: false, online: true, why: String::new(), next: None, update: update::State::Unknown, updating: false, was_on: false, tray_on: None, cfg,
+            log: VecDeque::new(), chart_x: None, gen: 0, stage: Stage::Gateway, gateway: String::new(), start: None, browser: None, link: None, quitting: false, want: false, auto: false, tries: 0, outage: false, lost: false, told: false, online: true, why: String::new(), next: None, update: update::State::Unknown, updating: false, was_on: false, looked: false, tray_on: None, cfg,
         };
         let pin = app.cfg.server().pin.clone();
         app.pin.set(&pin);
@@ -1212,8 +1236,7 @@ fn main() -> Result<()> {
                 if let Some(p) = [Page::Connect, Page::Servers, Page::Stats, Page::Log, Page::Settings].into_iter().find(|p| of("--page=") == Some(&(*p as u8).to_string())) { a.page = p; a.drawn = p; }
                 a.update = update::State::Updated;
                 a.note(format!("Updated to version {}", update::version()));
-                a.was_on = has("--vpn-was-on");
-                if a.was_on { a.note("The VPN was on before the update"); }
+                if has("--vpn-was-on") { a.resume(); }
             });
             plain_swap(h, true);
         }
@@ -1279,6 +1302,9 @@ fn demo(a: &mut App) {
         "servers" => a.page = Page::Servers,
         "servers2" => { a.page = Page::Servers; a.adding = true; a.draft_bad = true; a.draft.set("not a host"); a.cfg.servers.push(config::Server::new("vpn.example.com".into())); }
         "accounts" => { a.page = Page::Servers; let s = &mut a.cfg.servers[0]; s.accounts = ["me@example.com", "admin@example.com", ""].iter().enumerate().map(|(i, u)| config::Account { id: i as u32, user: u.to_string(), known: true }).collect(); s.account = 1; }
+        "news" => a.update = update::sample(),
+        "news-on" => { a.view = View::Connected; a.update = update::sample(); }
+        "news-busy" => { a.page = Page::Stats; a.update = update::State::Downloading("0.4.0".into(), 0.43); }
         "servers-on" => { a.page = Page::Servers; a.view = View::Connected; a.cfg.servers[0].accounts[0].user = "firstname.lastname@example.com".into(); }
         "waiting" => { a.view = View::Waiting; a.why = "The server could not be reached.".into(); a.next = Some(Instant::now() + Duration::from_secs(20)); }
         "offline" => { a.view = View::Waiting; a.online = false; a.next = Some(Instant::now() + Duration::from_secs(20)); }
