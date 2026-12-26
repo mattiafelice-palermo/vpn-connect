@@ -3,18 +3,20 @@
 var shell = WScript.CreateObject("WScript.Shell");
 var files = WScript.CreateObject("Scripting.FileSystemObject");
 var here = files.GetParentFolderName(WScript.ScriptFullName);
+// Windows gives services a temporary folder of its own choice, whatever TEMP says. The app reads this one.
+var logs = shell.Environment("Process")("VPN_CONNECT_RUN") || String(files.GetSpecialFolder(2));
 for (var e = new Enumerator(shell.Environment("Process")); !e.atEnd(); e.moveNext()) {
     var item = String(e.item()), cut = item.indexOf("=", 1);
     var name = item.substring(0, cut).toUpperCase(), value = item.substring(cut + 1);
     if (!/^(INTERNAL_IP|CISCO_SPLIT|CISCO_IPV6|VPNGATEWAY|TUNIDX)/.test(name)) continue;
     if (/^[0-9a-fA-F.:\/ ]*$/.test(value)) continue;
-    var out = files.OpenTextFile(files.GetSpecialFolder(2) + "\\vpnc.log", 8, true);
+    var out = files.OpenTextFile(logs + "\\vpnc.log", 8, true);
     out.WriteLine("Refused an unexpected value from the server for " + name);
     out.Close();
     WScript.Quit(1);
 }
 function note(text) {
-    var out = files.OpenTextFile(files.GetSpecialFolder(2) + "\\vpnc.log", 8, true);
+    var out = files.OpenTextFile(logs + "\\vpnc.log", 8, true);
     out.WriteLine(text);
     out.Close();
 }
@@ -39,4 +41,4 @@ if (reason == "attempt-reconnect") {
     }
 }
 if (reason == "reconnect") note("Connection restored");
-eval(files.OpenTextFile(here + "\\vpnc-script-win.js", 1).ReadAll());
+eval(files.OpenTextFile(here + "\\vpnc-script-win.js", 1).ReadAll().replace("fs.GetSpecialFolder(2)", "logs"));

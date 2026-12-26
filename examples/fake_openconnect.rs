@@ -4,6 +4,8 @@ use windows::{core::BOOL, Win32::System::Console::SetConsoleCtrlHandler};
 static STOP: AtomicBool = AtomicBool::new(false);
 unsafe extern "system" fn h(_: u32) -> BOOL { STOP.store(true, SeqCst); true.into() }
 fn say(s: &str) { println!("{s}"); let _ = std::io::stdout().flush(); sleep(Duration::from_millis(150)); }
+/// Where the service looks. Not the temporary folder: Windows gives services another one than they ask for.
+fn run() -> std::path::PathBuf { std::env::var_os("VPN_CONNECT_RUN").unwrap().into() }
 fn main() {
     unsafe { let _ = SetConsoleCtrlHandler(Some(h), true); }
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -21,8 +23,17 @@ fn main() {
         sleep(Duration::from_millis(if early { 300 } else { 5000 }));
         for l in ["GPST Dead Peer Detection detected dead peer!", "Failed to reconnect to host vpn.example.com: timed out", "sleep 10s, remaining timeout 60s"] { eprintln!("{l}"); }
         sleep(Duration::from_secs(4));
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("vpnc.log")).unwrap();
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(run().join("vpnc.log")).unwrap();
         let _ = writeln!(f, "Connection restored");
+    }
+    // The line comes back without a word from the script, only with data
+    if args.iter().any(|a| a == "--user=data") {
+        let _ = std::fs::write(run().join("rx"), "1000");
+        sleep(Duration::from_millis(5000));
+        eprintln!("GPST Dead Peer Detection detected dead peer!");
+        let _ = std::fs::write(run().join("rx"), "1400");
+        sleep(Duration::from_secs(6));
+        for i in 0..8 { let _ = std::fs::write(run().join("rx"), format!("{}", 2000 + i * 100)); sleep(Duration::from_millis(400)); }
     }
     // Lost the server and never gets through again by itself. "deaf" does not even react to Ctrl+C.
     let deaf = args.iter().any(|a| a == "--user=deaf");

@@ -9,7 +9,7 @@ use std::{
 };
 use vpn_core::{pipe::Pipe, proto::*, wide, ADAPTER, PIPE_NAME, SERVICE_NAME};
 use vpn_core::proto::Event;
-use windows::{core::*, Win32::{Foundation::*, NetworkManagement::IpHelper::{FreeMibTable, GetUnicastIpAddressTable}, Networking::WinSock::AF_INET, System::{Console::*, Diagnostics::ToolHelp::*, Services::*, Threading::*}}};
+use windows::{core::*, Win32::{Foundation::*, NetworkManagement::{IpHelper::{ConvertInterfaceAliasToLuid, FreeMibTable, GetIfEntry2, GetUnicastIpAddressTable, MIB_IF_ROW2}}, Networking::WinSock::AF_INET, System::{Console::*, Diagnostics::ToolHelp::*, Services::*, Threading::*}}};
 
 struct Tunnel { pid: u32, secret: String, last_error: String, user_stop: bool, reason: Option<String> }
 struct Shared {
@@ -53,7 +53,7 @@ fn connect(host: String, user: String, secret: String, kind: Secret, pin: Option
     let run = dir.join("run");
     let _ = std::fs::create_dir_all(&run);
     let _ = std::fs::remove_file(run.join("vpnc.log"));
-    c.envs([("TMP", &run), ("TEMP", &run)]).env("LOG2FILE", "1");
+    c.envs([("TMP", &run), ("TEMP", &run), ("VPN_CONNECT_RUN", &run)]).env("LOG2FILE", "1");
     if let Some(p) = pin { c.arg(format!("--servercert={p}")); }
     c.arg(&host).current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW.0);
     update(|t| *t = Status { phase: Phase::Connecting, host: host.clone(), user: user.clone(), ..Default::default() });
@@ -136,17 +136,38 @@ fn confirm() {
         }
     });
 }
-/// openconnect lost the gateway and tries again, perhaps before the connection counts as up. The end of that is only visible in the script's output.
+/// openconnect lost the gateway and tries again, perhaps before the connection counts as up. It does not say when that worked.
+/// The script does, and so does data from the VPN: openconnect passes none on while it is still trying.
 fn interrupted() {
     let mut start = false;
     update(|t| if matches!(t.phase, Phase::Connecting | Phase::Connected) && !t.retrying { t.retrying = true; start = true; });
-    if start { thread::spawn(|| while s().status.lock().unwrap().retrying { thread::sleep(Duration::from_millis(300)); script_log(); }); }
+    if start { thread::spawn(|| {
+        let (t0, mut last, mut grew) = (Instant::now(), received(), 0);
+        while s().status.lock().unwrap().retrying {
+            thread::sleep(Duration::from_millis(300));
+            script_log();
+            let n = received();
+            // What was still on its way when the line broke does not count
+            if n > last && t0.elapsed() > Duration::from_secs(2) { grew += 1; }
+            last = n;
+            if grew >= 3 { log("Data is arriving again"); update(|t| t.retrying = false); }
+        }
+    }); }
+}
+/// Bytes that came in through the VPN so far
+fn received() -> u64 {
+    #[cfg(feature = "demo")]
+    if std::env::var_os("VPN_CONNECT_FAKE").is_some() { return std::fs::read_to_string(s().dir.join("run").join("rx")).ok().and_then(|t| t.parse().ok()).unwrap_or(0); }
+    let mut row = MIB_IF_ROW2::default();
+    unsafe { if ConvertInterfaceAliasToLuid(PCWSTR(wide(ADAPTER).as_ptr()), &mut row.InterfaceLuid).is_ok() && GetIfEntry2(&mut row).is_ok() { row.InOctets } else { 0 } }
 }
 /// Passes on what the routes and DNS script wrote, once.
 fn script_log() {
     let f = s().dir.join("run").join("vpnc.log");
-    let Ok(b) = std::fs::read(&f) else { return };
-    if std::fs::remove_file(&f).is_ok() { for l in String::from_utf8_lossy(&b).lines().filter(|l| !l.trim().is_empty()) {
+    // Moved away first, so nothing written in between is lost. That fails while the script still has it open.
+    let mine = f.with_extension("read");
+    if std::fs::rename(&f, &mine).is_err() { return; }
+    if let Ok(b) = std::fs::read(&mine) { let _ = std::fs::remove_file(&mine); for l in String::from_utf8_lossy(&b).lines().filter(|l| !l.trim().is_empty()) {
         if l.contains("Connection restored") { update(|t| t.retrying = false); }
         log(redact(l.trim(), &[]));
     } }
