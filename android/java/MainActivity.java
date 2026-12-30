@@ -146,7 +146,8 @@ public final class MainActivity extends Activity {
         to.animate().cancel();
         to.setVisibility(View.VISIBLE);
         if (!smooth || from == to) { to.setAlpha(1); to.setTranslationY(0); return; }
-        from.animate().alpha(0).setDuration(90).withEndAction(() -> { if (page[tab] != from) from.setVisibility(View.GONE); });
+        to.bringToFront(); // a quick tap must reach the new page, not the one that is fading
+        from.animate().alpha(0).setStartDelay(0).setDuration(90).withEndAction(() -> { if (page[tab] != from) from.setVisibility(View.GONE); });
         to.setAlpha(0);
         to.setTranslationY(ui.dp(14));
         to.animate().alpha(1).translationY(0).setStartDelay(60).setDuration(220).setInterpolator(new android.view.animation.PathInterpolator(.2f, 0, 0, 1)).withEndAction(null);

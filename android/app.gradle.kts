@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.mattiafelicepalermo.vpnconnect"
         minSdk = 28
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.2.1"
     }
     // Flat folders, so that no path gets too long for Windows
     sourceSets {

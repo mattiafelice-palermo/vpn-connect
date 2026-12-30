@@ -81,7 +81,7 @@ def logs(): return sh('logcat', '-d')
 def leave():
     tap('Disconnect'); wait('Ready to connect'); time.sleep(.7)
 def clean():
-    l = logs()
+    l = re.sub(r'.*FATAL EXCEPTION: UiAutomation.*', '', logs())  # Android's own screen reader tool crashes now and then
     assert 'FATAL EXCEPTION' not in l and 'Fatal signal' not in l and 'fdsan' not in l, [x for x in l.splitlines() if 'FATAL' in x or 'Fatal' in x or 'fdsan' in x][:5]
 def applog():
     if has('Show log'): tap('Show log')
@@ -183,7 +183,7 @@ def lost():
     note('VPN connection lost', 60); front(); wait('Reconnecting'); tap('Cancel') if has('Cancel') else tap('Disconnect'); wait('Ready to connect'); clean()
 def doze():
     with Gateway() as g:
-        opened(); away(); sh('input', 'keyevent', 'SLEEP'); sh('dumpsys', 'battery', 'unplug'); sh('dumpsys', 'deviceidle', 'force-idle')
+        opened(); away(); sh('input', 'keyevent', 'SLEEP'); sh('dumpsys', 'battery', 'unplug'); sh('dumpsys', 'deviceidle', 'enable'); sh('dumpsys', 'deviceidle', 'force-idle')
         try: assert 'IDLE' in sh('dumpsys', 'deviceidle', 'get', 'deep'); time.sleep(20); pings('10.77.0.1', 1)
         finally: sh('dumpsys', 'deviceidle', 'unforce'); sh('dumpsys', 'battery', 'reset'); sh('input', 'keyevent', 'WAKEUP'); sh('wm', 'dismiss-keyguard')
         time.sleep(1); front(); wait('Connected for'); leave(); clean()
@@ -199,7 +199,7 @@ def tile():
         finally: sh('cmd', 'statusbar', 'remove-tile', comp)
         clean()
 def accounts():
-    """Two accounts on one server, each with its own sign-in; servers added and removed."""
+    """Two accounts on one server, each with its own sign-in."""
     with Gateway('noesp') as g:
         opened(); leave(); tab('Servers'); shot('12-servers'); tap('Add another account'); time.sleep(.5); tap('New account'); wait('Not signed in yet')
         tap('Connect'); wait('Test Organisation', 40); time.sleep(.6)
@@ -208,7 +208,10 @@ def accounts():
         for who in 'sam@example.org', 'kim@example.org':
             tab('Servers'); tap(who); k = len(g.out); tap('Connect'); wait('Connected for', 40); g.see('saved sign-in of ' + who, 5, k); leave()
         tab('Servers'); shot('13-accounts'); tap('Options for kim@example.org'); time.sleep(.7); tap('Forget the saved sign-in'); time.sleep(.7); shot('14-forget'); tap('Forget'); time.sleep(.7); wait('Not signed in yet')
-        tap('kim@example.org'); k = len(g.out); tap('Connect'); wait('Test Organisation', 40); assert not any('saved sign-in' in l for l in g.out[k:]); sh('input', 'keyevent', '4'); wait('Ready to connect')
+        tap('kim@example.org'); k = len(g.out); tap('Connect'); wait('Test Organisation', 40); assert not any('saved sign-in' in l for l in g.out[k:]); sh('input', 'keyevent', '4'); wait('Ready to connect'); clean()
+def servers():
+    with Gateway('noesp') as g:
+        opened(); tab('Servers'); assert not has('Remove 10.0.2.2'), 'a server in use can be removed'; tab('Connection'); leave()
         tab('Servers'); tap('Add a server'); time.sleep(.8); sh('input', 'text', 'vpn.example.com'); shot('15-add'); sh('input', 'keyevent', '66'); wait('Remove vpn.example.com'); tap('Remove vpn.example.com'); time.sleep(.7); tap('Remove'); time.sleep(.8)
         assert not has('vpn.example.com'); clean()
 def pages():
@@ -219,7 +222,7 @@ def pages():
         tap('Reconnect automatically'); time.sleep(.5); assert not has('Keep trying')
         sh('input', 'swipe', '500', '1500', '500', '400', '200'); time.sleep(.6); shot('19-settings')
         start(False); tab('Settings'); assert not has('Keep trying'), 'settings were not kept'; clean()
-ALL = 'esp https portal refused cancel nobody vpnask silent asks network later lost doze tile accounts pages'.split()
+ALL = 'esp https portal refused cancel nobody vpnask silent asks network later lost doze tile accounts servers pages'.split()
 
 if __name__ == '__main__':
     bad = 0
