@@ -3,6 +3,8 @@
 A small native Windows app for Palo Alto GlobalProtect VPNs that use single sign-on (SAML). It signs you in inside
 its own window and runs the official `openconnect` underneath.
 
+There is also a [version for Android phones](android/README.md).
+
 ## Install
 
 1. Disconnect or quit the official GlobalProtect client. Two VPN clients should not be active at once.

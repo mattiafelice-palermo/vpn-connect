@@ -1,0 +1,29 @@
+VPN Connect, two changes to how GlobalProtect sessions survive interruptions:
+- After a pause (the phone changed networks), get a fresh configuration instead of falling back to HTTPS at once.
+- When ESP fails, openconnect tries HTTPS once and ends the whole session if that does not work at that moment, for
+  example between two networks. Try again like after any other interruption instead, and report the change.
+
+--- a/gpst.c
++++ b/gpst.c
+@@ -1142,6 +1142,8 @@
+ 		return 0;
+ 	case DTLS_SECRET:
+ 	case DTLS_SLEEPING:
++		if (!vpninfo->new_dtls_started)
++			goto do_reconnect;
+ 		/* Allow 5 seconds after configuration for ESP to start */
+ 		if (!ka_check_deadline(timeout, time(NULL), vpninfo->new_dtls_started + 5)) {
+ 			vpninfo->delay_tunnel_reason = "awaiting GPST ESP connection";
+@@ -1154,9 +1156,10 @@
+ 		/* XX: gpst_connect does nothing if ESP is enabled and has secrets */
+ 		vpninfo->dtls_state = DTLS_NOSECRET;
+ 		if ((ret = gpst_connect(vpninfo))) {
+-			vpninfo->quit_reason = "GPST connect failed";
+-			return ret;
++			goto do_reconnect;
+ 		}
++		if (tun_is_up(vpninfo) && vpninfo->reconnected)
++			vpninfo->reconnected(vpninfo->cbdata);
+ 		break;
+ 	case DTLS_NOSECRET:
+ 		/* HTTPS tunnel already started, or getconfig.esp did not provide any ESP keys */
