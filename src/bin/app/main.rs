@@ -52,6 +52,7 @@ const T_QUIET: usize = 8;
 const T_COUNT: usize = 9;
 const T_NET: usize = 10;
 const T_POP: usize = 11;
+const T_PROBE: usize = 12;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum View { Disconnected, Checking, Signin, Connecting(u8), Connected, Waiting, Disconnecting, Failed(&'static str, String) }
@@ -70,6 +71,8 @@ pub enum Msg {
     LinkDown(Option<String>),
     Service(Event),
     Latency(Option<u32>),
+    /// For the VPN with this address: what to say if Windows blocks its traffic
+    Blocked(String, Option<String>),
     Forgotten(u32, bool),
     Network,
     Checked(bool, std::result::Result<Option<update::Release>, String>),
@@ -136,6 +139,9 @@ pub struct App {
     last: Option<(Instant, u64, u64)>,
     pub latency: Option<Option<u32>>,
     ticks: u32,
+    /// Connected, but Windows lets nothing through: why, in words. And how often that was looked at.
+    pub blocked: Option<String>,
+    probes: u32,
     /// Each line with the width it was measured for and its height there
     pub log: VecDeque<(Cell<(f32, f32)>, String)>,
     pub chart_x: Option<f32>,
@@ -246,6 +252,7 @@ impl App {
     pub fn split(&self) -> bool { self.open || self.anim.is_some() }
     pub fn waiting(&self) -> String {
         if !self.online { return "Waiting for a network connection.".into(); }
+        if let Some(b) = &self.blocked { return b.clone(); }
         match self.next {
             Some(_) => {
                 let left = match (self.cfg.limit, self.began) {
@@ -260,7 +267,7 @@ impl App {
     }
     /// The line about the next attempt, whether the app makes it or openconnect.
     pub fn countdown(&self) -> Option<String> {
-        if self.view != View::Waiting || !self.online { return None; }
+        if self.view != View::Waiting || !self.online || self.blocked.is_some() { return None; }
         if self.renewing { return Some("Connecting again".into()); }
         let s = self.next.or(self.pause).map_or(0, |t| t.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000));
         Some(if s > 0 { format!("Next attempt in {}:{:02}", s / 60, s % 60) } else { "Trying now".into() })
@@ -296,6 +303,7 @@ impl App {
         if std::mem::discriminant(&old) != std::mem::discriminant(&self.view) && !matches!((&old, &self.view), (View::Signin, View::Checking) | (View::Checking, View::Signin)) { self.headed = self.said; }
         self.stop(T_REVEAL);
         if self.view != View::Waiting { self.stop(T_RETRY); (self.next, self.pause) = (None, None); }
+        if !matches!(self.view, View::Connected | View::Waiting) { self.blocked = None; self.stop(T_PROBE); }
         if self.view == View::Connected {
             self.want = self.cfg.retry;
             self.auto = false;
@@ -305,6 +313,8 @@ impl App {
             self.ticks = 0;
             self.sample = Default::default();
             self.enter();
+            self.probes = 0;
+            self.timer(T_PROBE, 2000);
             if self.visible() { self.timer(T_TICK, 1000); }
         } else { self.stop(T_TICK); }
         self.tell(old);
@@ -356,6 +366,36 @@ impl App {
         let why = if self.online { self.why.clone() } else { "There is no network.".into() };
         self.toast(if self.lost { "VPN connection lost" } else { "VPN not connected yet" }, &format!("{why} The app keeps trying to connect."), true);
     }
+    /// Looks whether Windows lets anything into the VPN. Another VPN's kill switch blocks everything but itself, and then
+    /// this one is connected but useless.
+    fn probe(&mut self) {
+        self.stop(T_PROBE);
+        if self.link.is_none() || self.renewing || !matches!(self.view, View::Connected | View::Waiting) { return; }
+        let a = self.status.address.clone();
+        std::thread::spawn(move || { let b = stats::blocked(&a); post(Msg::Blocked(a, b)); });
+    }
+    fn probed(&mut self, address: String, now: Option<String>) {
+        if self.link.is_none() || self.renewing || address != self.status.address || !matches!(self.view, View::Connected | View::Waiting) { return; }
+        self.probes += 1;
+        // A kill switch may take a few seconds to notice a new VPN. After that only a change of network is a reason to look again.
+        if now.is_some() { self.timer(T_PROBE, 5000); } else if self.probes < 4 { self.timer(T_PROBE, 6000); }
+        if now == self.blocked { return; }
+        let was = std::mem::replace(&mut self.blocked, now).is_some();
+        self.said = Instant::now();
+        match self.blocked.clone() {
+            Some(t) => {
+                self.note(format!("Traffic is blocked. {t}"));
+                if !was && self.quiet() <= crate::now() { self.toast("VPN traffic is blocked", &t, true); self.told |= self.outage; }
+            }
+            None => {
+                self.note("Windows lets traffic into the VPN again");
+                if self.view == View::Connected { toast::clear("state"); self.unpop(pop::STATE); let h = self.status.host.clone(); self.toast("Connected again", &h, true); }
+            }
+        }
+        if !was || self.blocked.is_none() { self.headed = self.said; }
+        self.tray(true);
+        self.redraw();
+    }
     fn front(&self) -> bool { self.visible() && unsafe { GetForegroundWindow() } == self.h }
     /// Nothing is shown while the app itself is in front, because it says the same.
     fn toast(&mut self, title: &str, text: &str, problem: bool) -> bool {
@@ -367,13 +407,14 @@ impl App {
         #[cfg(feature = "demo")]
         if std::env::var_os("VPN_CONNECT_TOAST").is_none() { return true; }
         let update = title == "Update available";
-        let trouble = problem && matches!(self.view, View::Failed(..) | View::Waiting);
+        let trouble = problem && (self.blocked.is_some() || matches!(self.view, View::Failed(..) | View::Waiting));
         // What matters also goes into Windows' own list, for whoever is away or has Do Not Disturb on
         if update { toast::keep("update", title, text, Some(("Update", "update"))); }
         else if trouble {
             toast::keep("state", title, text, match self.view {
                 View::Failed("Sign-in needed", _) => Some(("Sign in", "connect")),
                 View::Failed(..) => Some(("Try again", "connect")),
+                View::Connected => None,
                 _ => Some(("Snooze for 1 hour", "snooze")),
             });
         }
@@ -386,12 +427,12 @@ impl App {
             View::Failed(..) => { p.look = Look::Bad; p.acts = vec![("Try again", Act::Connect)]; p.stay(4.0 * usual); }
             View::Waiting => {
                 p.look = Look::Bad;
-                p.live = title != "VPN keeps dropping";
+                p.live = title != "VPN keeps dropping" && self.blocked.is_none();
                 p.acts = vec![("Reconnect", Act::Hurry)];
-                if p.live { p.acts.push(("Snooze", Act::Snooze)); }
+                if p.live || self.blocked.is_some() { p.acts.push(("Snooze", Act::Snooze)); }
                 p.stay(3.0 * usual);
             }
-            View::Connected => {}
+            View::Connected => if self.blocked.is_some() { p.look = Look::Bad; p.stay(4.0 * usual); },
             _ => p.look = Look::Off,
         }
         self.pop(p);
@@ -674,6 +715,8 @@ impl App {
         let new = ways.first().is_some_and(|w| self.place.is_none_or(|p| !p.same(w)));
         if new { self.place = ways.first().copied(); }
         if self.link.is_some() {
+            self.probes = self.probes.min(2);
+            self.timer(T_PROBE, 3000);
             self.cut |= !self.stands(&ways);
             // Several of these come at once, and a new network needs a moment before names resolve
             if self.cut { self.timer(T_NET, 1500); }
@@ -701,6 +744,7 @@ impl App {
         self.note(format!("{why} Connecting again"));
         self.leave(why, true);
         self.renewing = true;
+        self.blocked = None;
         self.why = why.into();
         self.go(View::Waiting);
         if let Some(p) = &self.link { let _ = p.send(&Request::Drop); }
@@ -953,6 +997,7 @@ impl App {
             Msg::Service(e) => self.service(e),
             Msg::Clicked(what) => self.clicked(&what),
             Msg::Latency(l) => { self.latency = Some(l); self.redraw(); }
+            Msg::Blocked(a, b) => self.probed(a, b),
             Msg::Network => self.network(),
             Msg::Forgotten(id, ok) => {
                 self.cfg.set_known(id, !ok);
@@ -1205,7 +1250,7 @@ impl App {
 
     /// The tray icon: green dot, red, orange, or grey while the VPN is off
     fn sign(&self) -> (u16, &'static str) {
-        match self.view { View::Connected => (2, "connected"), View::Failed(..) => (3, "problem"), View::Disconnected => (4, "off"), _ => (5, "busy") }
+        match self.view { View::Connected | View::Waiting if self.blocked.is_some() => (3, "problem"), View::Connected => (2, "connected"), View::Failed(..) => (3, "problem"), View::Disconnected => (4, "off"), _ => (5, "busy") }
     }
     fn tray(&mut self, on: bool) {
         let lit = self.view == View::Connected;
@@ -1215,7 +1260,7 @@ impl App {
             n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
             n.uCallbackMessage = WM_TRAY;
             n.hIcon = icon(self.sign().0, GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(self.h)));
-            let tip = match &self.view { View::Connected => format!("VPN Connect: connected to {}", self.status.host), View::Failed(t, _) => format!("VPN Connect: {}", t.to_lowercase()), View::Disconnected => "VPN Connect: disconnected".into(), View::Waiting => "VPN Connect: reconnecting".into(), _ => "VPN Connect: working".into() };
+            let tip = match &self.view { View::Connected | View::Waiting if self.blocked.is_some() => "VPN Connect: traffic is blocked".into(), View::Connected => format!("VPN Connect: connected to {}", self.status.host), View::Failed(t, _) => format!("VPN Connect: {}", t.to_lowercase()), View::Disconnected => "VPN Connect: disconnected".into(), View::Waiting => "VPN Connect: reconnecting".into(), _ => "VPN Connect: working".into() };
             for (d, s) in n.szTip.iter_mut().take(127).zip(tip.encode_utf16()) { *d = s; }
             if self.tray_on.is_none() || !Shell_NotifyIconW(NIM_MODIFY, &n).as_bool() { let _ = Shell_NotifyIconW(NIM_ADD, &n); }
             let _ = DestroyIcon(n.hIcon);
@@ -1633,7 +1678,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             WM_TIMER if w.0 == T_ANIM => { if with(|a| { let m = a.moving(); if m { a.step(); } m }) == Some(true) { let _ = UpdateWindow(h); } zero }
             WM_SETTINGCHANGE => { with(|a| a.taste()); DefWindowProcW(h, m, w, l) }
             WM_TIMER => {
-                with(|a| match w.0 { T_REVEAL => a.reveal(), T_TICK => a.tick(), T_QUIT => a.end(), T_UPDATE => { a.timer(T_UPDATE, (hour() * 1000) as u32); a.look(3 * hour()); }, T_RETRY => a.retry(), T_WARN => a.warn(), T_QUIET => a.awake(), T_COUNT => a.count(), T_NET => a.settled(), T_POP => a.paint_pops(), _ => {} });
+                with(|a| match w.0 { T_REVEAL => a.reveal(), T_TICK => a.tick(), T_QUIT => a.end(), T_UPDATE => { a.timer(T_UPDATE, (hour() * 1000) as u32); a.look(3 * hour()); }, T_RETRY => a.retry(), T_WARN => a.warn(), T_QUIET => a.awake(), T_COUNT => a.count(), T_NET => a.settled(), T_PROBE => a.probe(), T_POP => a.paint_pops(), _ => {} });
                 zero
             }
             WM_MSG => {
@@ -1724,7 +1769,7 @@ fn main() -> Result<()> {
         let mut app = App {
             h, child, menu, gfx: None, page: Page::Connect, view: View::Disconnected, hover: None, down: None, focus: None, keys: false, scroll: 0.0, max_scroll: 0.0,
             paste: Edit { secret: true, ..Default::default() }, pin: Edit::default(), draft: Edit::default(), draft_bad: false, adding: false, external: false, page_host: String::new(),
-            base_w: MIN.0, open: false, before: RECT::default(), anim: None, hits: vec![], status: Status::default(), speed: VecDeque::new(), motion: Motion::new(), born: Instant::now(), turned: Instant::now(), headed: Instant::now(), said: Instant::now(), moved: Instant::now(), drawn: Page::Connect, live: R::default(), sample: Default::default(), last: None, latency: None, ticks: 0,
+            base_w: MIN.0, open: false, before: RECT::default(), anim: None, hits: vec![], status: Status::default(), speed: VecDeque::new(), motion: Motion::new(), born: Instant::now(), turned: Instant::now(), headed: Instant::now(), said: Instant::now(), moved: Instant::now(), drawn: Page::Connect, live: R::default(), sample: Default::default(), last: None, latency: None, ticks: 0, blocked: None, probes: 0,
             log: VecDeque::new(), chart_x: None, gen: 0, stage: Stage::Gateway, gateway: String::new(), start: None, browser: None, loaded: false, link: None, quitting: false, want: false, auto: false, tries: 0, began: None, drops: vec![], hush: 0, session: None, past: None, history: false, sure: false, outage: false, lost: false, told: false, online: true, base: None, place: None, cut: false, renewing: false, why: String::new(), next: None, pause: None, update: update::State::Unknown, updating: false, was_on: false, looked: 0, tray_on: None, rested: Instant::now(), asleep: false, pops: None, asked: false, asking: false, leaving: false, doubt: None, ticked: false, napped: (0, Instant::now()), naps: false, tab: 0, tabbed: Instant::now(), rec: None, taken: [false; 3], key_note: String::new(), cfg,
         };
         let pin = app.cfg.server().pin.clone();
@@ -1814,6 +1859,7 @@ fn demo(a: &mut App) {
         "checking" => a.view = View::Checking,
         "connecting" => a.view = View::Connecting(1),
         "connected" => a.view = View::Connected,
+        "blocked" | "blocked-waiting" => { a.view = if d == "blocked" { View::Connected } else { a.outage = true; View::Waiting }; a.blocked = Some(stats::advice(Some("OtherVPN"))); }
         "refused" => a.view = View::Failed("Sign-in refused", "Microsoft accepted your sign-in, but the gateway did not. Sign in again to get a new one-time pass.".into()),
         "external" => { a.view = View::Signin; a.external = true; }
         "servers" => a.page = Page::Servers,

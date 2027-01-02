@@ -210,7 +210,7 @@ impl P<'_> {
             }
             self.g.text(name, r(0.0, y + 42.0, 84.0, 16.0), 12.0, F::Med, ink, Al::Ce);
             if p == Page::Connect {
-                let c = match self.a.view { View::Connected => Some(0x17663A), View::Failed(..) => Some(0xA31515), _ => None };
+                let c = match self.a.view { View::Connected | View::Waiting if self.a.blocked.is_some() => Some(0xA31515), View::Connected => Some(0x17663A), View::Failed(..) => Some(0xA31515), _ => None };
                 if let Some(c) = c { self.g.circle(61.0, y + 13.0, 5.0, 0.0, rgb(c)); }
             }
             if p == Page::Settings && matches!(self.a.update, State::Available(_)) { self.g.circle(61.0, y + 13.0, 5.0, 0.0, PRI); }
@@ -262,7 +262,10 @@ impl P<'_> {
         let v = if self.a.updating { &View::Disconnecting } else { &self.a.view };
         let busy = matches!(v, View::Checking | View::Signin | View::Connecting(_) | View::Waiting);
         let solid = matches!(v, View::Disconnected | View::Failed(..));
+        // Connected, but nothing gets through
+        let shut = self.a.blocked.as_ref().filter(|_| matches!(v, View::Connected | View::Waiting));
         let (tile, tink, head, line, style) = match v {
+            _ if shut.is_some() => (rgb(0xFFDAD6), rgb(0x8C1010), rgb(0x8C1010), rgb(0xA31515), 2),
             View::Connected => (rgb(0xC2EBCD), rgb(0x0E4D2A), rgb(0x0E4D2A), rgb(0x17663A), 0),
             View::Failed(..) => (rgb(0xFFDAD6), rgb(0x8C1010), rgb(0x8C1010), rgb(0xA31515), 2),
             _ if busy => (rgb(0xC7E7F8), DEEP, DEEP, PRI, 1),
@@ -294,6 +297,7 @@ impl P<'_> {
             View::Checking => ("Signing in", "Checking for a saved sign-in.".into()),
             View::Signin => ("Signing in", if self.a.external { if self.a.draft_bad { "That is not a complete sign-in link. Copy the whole link that starts with globalprotectcallback:" } else { "Finish in your browser. If it does not come back here, paste the sign-in link:" }.into() } else { "Finish on the right.".into() }),
             View::Connecting(s) => ("Connecting", ["Contacting the gateway.", "Starting the tunnel.", "Setting routes and DNS."][(*s).min(2) as usize].into()),
+            _ if shut.is_some() => ("Traffic is blocked", shut.cloned().unwrap_or_default()),
             View::Connected => ("Connected", String::new()),
             View::Waiting => ("Reconnecting", self.a.waiting()),
             View::Disconnecting if self.a.updating => ("Updating", if self.a.was_on { "The VPN comes back when the new version is in place." } else { "This takes a few seconds." }.into()),

@@ -12,6 +12,29 @@ pub fn online() -> bool {
 pub struct Way { adapter: u64, address: u32, router: u32, cost: u32 }
 impl Way { pub fn same(&self, o: &Way) -> bool { (self.adapter, self.address, self.router) == (o.adapter, o.address, o.router) } }
 
+/// Kinds of adapter that VPNs use: dial-up (Windows' own VPNs), virtual and tunnel. This VPN is one of them.
+fn virtual_(kind: u32) -> bool { matches!(kind, 23 | 53 | 131) }
+
+/// The name of another VPN that is on, if it has one worth showing. `own` is this VPN's adapter.
+pub fn other(own: u64) -> Option<String> {
+    let mut out = None;
+    unsafe {
+        let mut t = std::ptr::null_mut();
+        if GetIpForwardTable2(AF_INET, &mut t).is_err() { return None; }
+        // A VPN for everything takes over the default route, in one piece or in two halves
+        for r in std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize).iter().filter(|r| r.DestinationPrefix.PrefixLength <= 1 && r.InterfaceLuid.Value != own) {
+            let mut i = MIB_IF_ROW2 { InterfaceLuid: r.InterfaceLuid, ..Default::default() };
+            let mut p = MIB_IPINTERFACE_ROW { Family: AF_INET, InterfaceLuid: r.InterfaceLuid, ..Default::default() };
+            if GetIfEntry2(&mut i).is_err() || !virtual_(i.Type) || GetIpInterfaceEntry(&mut p).is_err() || !p.Connected { continue; }
+            let n = String::from_utf16_lossy(&i.Alias).trim_end_matches('\0').to_string();
+            // Names Windows makes up say nothing
+            if !n.is_empty() && !n.starts_with("Local Area Connection") && !n.starts_with("Ethernet") { out = Some(n); break; }
+        }
+        FreeMibTable(t as _);
+    }
+    out
+}
+
 /// Every way to the internet but those through a VPN, the preferred one first.
 pub fn ways() -> Vec<Way> {
     #[cfg(feature = "demo")]
@@ -26,8 +49,7 @@ pub fn ways() -> Vec<Way> {
         let own = std::slice::from_raw_parts((*a).Table.as_ptr(), (*a).NumEntries as usize);
         for r in std::slice::from_raw_parts((*r).Table.as_ptr(), (*r).NumEntries as usize).iter().filter(|r| r.DestinationPrefix.PrefixLength == 0) {
             let mut i = MIB_IF_ROW2 { InterfaceLuid: r.InterfaceLuid, ..Default::default() };
-            // 53 is a virtual adapter: this VPN or another one
-            if GetIfEntry2(&mut i).is_err() || i.Type == 53 { continue; }
+            if GetIfEntry2(&mut i).is_err() || virtual_(i.Type) { continue; }
             let mut p = MIB_IPINTERFACE_ROW { Family: AF_INET, InterfaceLuid: r.InterfaceLuid, ..Default::default() };
             if GetIpInterfaceEntry(&mut p).is_err() || !p.Connected { continue; }
             let Some(own) = own.iter().find(|a| a.InterfaceLuid.Value == r.InterfaceLuid.Value && a.DadState == IpDadStatePreferred) else { continue };

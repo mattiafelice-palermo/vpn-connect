@@ -59,6 +59,8 @@ notifications are off.
 - Under that switch you choose for how long it tries: **Always**, **For a time** (5 minutes to 8 hours) or **A few times**
   (3 to 100 attempts). Then it stops and says so. Without a network neither runs out, and a new network, waking the PC or
   **Reconnect** starts afresh.
+- **Traffic is blocked**: the VPN is up, but Windows refuses to send anything through it. Usually another VPN is on with a
+  kill switch. The app names it if it can. Disconnect that VPN or turn its kill switch off.
 - **Connect when the app opens**: together with **Start with Windows**, the VPN comes up after you sign in to the PC.
 - If Microsoft wants you to sign in again, a notification says so. No window opens by itself.
 
@@ -125,7 +127,8 @@ Needs Rust (MSVC toolchain) and Visual Studio Build Tools with the Windows SDK. 
     powershell -ExecutionPolicy Bypass -File build.ps1
 
 This checks the openconnect files against `payload\openconnect.sha256`, builds everything and writes
-`dist\VPN-Connect-Setup.exe`. Tests: `cargo test`.
+`dist\VPN-Connect-Setup.exe`. Tests: `cargo test`, and
+`tests/window/drive.py` for the window itself.
 
 GitHub does the same for every change, from this repository alone: see
 [the builds](https://github.com/mattiafelice-palermo/vpn-connect/actions/workflows/build.yml).

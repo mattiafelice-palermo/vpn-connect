@@ -61,13 +61,38 @@ unsafe fn routes(l: NET_LUID_LH, me: Ipv4Addr) -> String {
     if all { "All traffic".into() } else if n == 1 { "1 network".into() } else { format!("{n} networks") }
 }
 
-pub fn ping(to: Ipv4Addr) -> Option<u32> {
+pub fn ping(to: Ipv4Addr) -> Option<u32> { echo(to).ok() }
+
+/// The time a ping took, or why there was no answer.
+fn echo(to: Ipv4Addr) -> Result<u32, u32> {
     unsafe {
-        let h = IcmpCreateFile().ok()?;
+        let h = IcmpCreateFile().map_err(|_| 0u32)?;
         let mut out = [0u64; 32];
         let n = IcmpSendEcho(h, u32::from_ne_bytes(to.octets()), b"vpnconnect".as_ptr() as _, 10, None, out.as_mut_ptr() as _, 256, 1500);
+        let e = windows::Win32::Foundation::GetLastError().0;
         let _ = IcmpCloseHandle(h);
         let r = &*(out.as_ptr() as *const ICMP_ECHO_REPLY);
-        (n > 0 && r.Status == 0).then_some(r.RoundTripTime)
+        if n == 0 { Err(e) } else if r.Status == 0 { Ok(r.RoundTripTime) } else { Err(r.Status) }
+    }
+}
+
+/// Whether Windows itself refuses to send into the VPN, as it does when another VPN's kill switch or a firewall tells it to,
+/// and what to do about it. A server that does not answer is something else and gives another result.
+pub fn blocked(address: &str) -> Option<String> {
+    #[cfg(feature = "demo")]
+    if std::env::var_os("VPN_CONNECT_DATA").is_some() { return std::fs::read_to_string(crate::config::dir().join("blocked.txt")).ok().map(|n| advice(Some(n.trim()).filter(|n| !n.is_empty()))); }
+    let s = sample(address, &Sample::default(), true)?;
+    let to = s.dns?;
+    // IP_GENERAL_FAILURE, twice, because it also happens for a moment while an adapter is being set up
+    for i in 0..2 {
+        if i > 0 { std::thread::sleep(std::time::Duration::from_millis(1500)); }
+        if echo(to) != Err(11050) { return None; }
+    }
+    Some(advice(crate::net::other(s.luid?).as_deref()))
+}
+pub fn advice(other: Option<&str>) -> String {
+    match other {
+        Some(n) => format!("Windows refuses to send anything through this VPN. {n} is on too, and its kill switch is the likely cause. Disconnect {n} or turn that off."),
+        None => "Windows refuses to send anything through this VPN. The usual cause is the kill switch of another VPN, or a firewall.".into(),
     }
 }
